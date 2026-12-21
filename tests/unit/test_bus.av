@@ -1,0 +1,131 @@
+// Bottom-up offline unit tests for alumna_nats.bus and alumna_nats facade.
+
+import alumna.connections { Connections }
+import alumna.context { Context, Result }
+import alumna.error { StoreError }
+import alumna.schema { Method }
+import alumna.types { AnyData, Record }
+import alumna_nats
+import alumna_nats.bus { NatsBus, StopFlag }
+import nats
+import std.sync
+import std.testing
+import std.time
+
+class FakeBusLog {
+  pub sent: Array(String) = []
+  pub flushed: Int = 0
+  pub fail_next: Bool = false
+
+  pub fn initialize {
+  }
+}
+
+fn main {
+  t = std.testing.Test.new()
+
+  t.test("NatsBus offline runner: publish, publish_json, flush, drain, close, after_commit_hook", () {
+    log_mu = sync.Mutex(FakeBusLog).new(FakeBusLog.new())
+    bus = NatsBus.from_runner(
+      (subj: String, payload: String): Void | nats.NatsError {
+        log_mu.with (st): Void | nats.NatsError {
+          if st.fail_next {
+            st.fail_next = false
+            return nats.NatsError { msg: "err nats://u:secret@127.0.0.1:4222" }
+          }
+          st.sent.push("${subj}=${payload}")
+        }
+      },
+      flush_fn: (ms: Int): Void | nats.NatsError {
+        _ = ms
+        log_mu.with (st) { st.flushed += 1 }
+      }
+    )
+
+    t.check(!bus.is_closed(), "runner bus not closed")
+    bus.publish("orders.created", "hi") else _ { panic("pub") }
+    rec: Record = ["id": 7]
+    bus.publish_json("orders.json", rec) else _ { panic("pub json") }
+    bus.flush() else _ { panic("flush") }
+    bus.drain() else _ { panic("drain") }
+
+    n_sent = log_mu.with (st): Int { st.sent.size }
+    s0 = log_mu.with (st): String { st.sent[0] }
+    s1 = log_mu.with (st): String { st.sent[1] }
+    fl = log_mu.with (st): Int { st.flushed }
+    t.check(n_sent == 2 && s0 == "orders.created=hi" && s1 == "orders.json={\"id\":7}" && fl == 1, "publish + publish_json + flush recorded")
+
+    // Error propagation + credential sanitization
+    log_mu.with (st) { st.fail_next = true }
+    err_msg = switch bus.publish("orders.fail", "x") {
+      case e: StoreError { e.message() }
+      else { "" }
+    }
+    t.check(err_msg == "err nats://***@127.0.0.1:4222", "publish error sanitized")
+
+    // Invalid subject rejected
+    bad_subj = switch bus.publish("orders.*", "x") {
+      case StoreError { true }
+      else { false }
+    }
+    t.check(bad_subj, "wildcard publish rejected")
+
+    // Runner without client returns StoreError on subscribe/queue_subscribe/request/start_fanout
+    if _ = bus.subscribe("a.b") { t.check(false, "sub needs client") } else _ { t.check(true, "sub without client errors") }
+    if _ = bus.queue_subscribe("a.b", "q") { t.check(false, "qsub needs client") } else _ { t.check(true, "qsub without client errors") }
+    if _ = bus.request("a.b", "x") { t.check(false, "req needs client") } else _ { t.check(true, "req without client errors") }
+    stop = sync.Mutex(StopFlag).new(StopFlag.new())
+    if _ = bus.start_fanout("a.*", Connections.memory(), "/t", stop) { t.check(false, "fanout needs client") } else _ { t.check(true, "start_fanout without client errors") }
+
+    // after_commit_hook publishes CRUD events without blocking flush by default
+    hook = bus.after_commit_hook("messages") else _ { panic("hook") }
+    ctx_find = Context.new("/messages", Method.find)
+    _ = (hook)(ctx_find)
+    t.check(log_mu.with (st): Int { st.sent.size } == 2, "find does not publish")
+
+    ctx_create = Context.new("/messages", Method.create)
+    ctx_create.result = Result.one(["body": "hi"])
+    _ = (hook)(ctx_create)
+    t.check(log_mu.with (st): Int { st.sent.size } == 3, "create publishes event")
+    t.check(log_mu.with (st): Int { st.flushed } == 1, "default after_commit_hook does not force blocking flush")
+    t.check(log_mu.with (st): String { st.sent[2] } == "messages.created={\"event\":\"created\",\"path\":\"/messages\",\"result\":{\"body\":\"hi\"}}", "event payload exact")
+
+    // Opt-in flush: true flushes only when publish succeeds
+    hook_flush = bus.after_commit_hook("messages", flush: true) else _ { panic("hook_flush") }
+    _ = (hook_flush)(ctx_create)
+    t.check(log_mu.with (st): Int { st.flushed } == 2, "flush: true flushes after successful publish")
+    log_mu.with (st) { st.fail_next = true }
+    _ = (hook_flush)(ctx_create)
+    t.check(log_mu.with (st): Int { st.flushed } == 2, "flush: true skips flush when publish fails")
+
+    if _ = bus.after_commit_hook("bad.*") {
+      t.check(false, "wildcard prefix must fail")
+    } else _ {
+      t.check(true, "wildcard prefix rejected")
+    }
+
+    bus.close()
+    nil
+  })
+
+  t.test("connect and from_env error paths", () {
+    if _ = alumna_nats.connect("http://bad") {
+      t.check(false, "bad scheme must fail")
+    } else _ {
+      t.check(true, "connect rejects bad scheme")
+    }
+    if _ = alumna_nats.from_env("ALUMNA_NATS_NONEXISTENT_ENV_XYZ") {
+      t.check(false, "missing env must fail")
+    } else _ {
+      t.check(true, "from_env rejects missing env")
+    }
+    if _ = alumna_nats.connect("nats://127.0.0.1:1", timeout: time.Duration.millis(100)) {
+      t.check(false, "unreachable must fail")
+    } else _ {
+      t.check(true, "unreachable port returns StoreError")
+    }
+    nil
+  })
+
+  t.finish()
+}

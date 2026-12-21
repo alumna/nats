@@ -1,0 +1,133 @@
+// Bottom-up offline unit tests for alumna_nats.validate.
+
+import alumna.context { Result }
+import alumna.error { StoreError }
+import alumna.schema { Method }
+import alumna.types { AnyData, Record }
+import alumna_nats.validate {
+  duration_to_timeout_ms,
+  format_event_payload,
+  max_timeout_ms,
+  method_to_event,
+  sanitize_error,
+  validate_queue_group,
+  validate_subject,
+  validate_url
+}
+import std.testing
+import std.time
+
+fn is_ok(r: Void | StoreError): Bool {
+  switch r {
+    case StoreError { false }
+    else { true }
+  }
+}
+
+fn main {
+  t = std.testing.Test.new()
+
+  t.test("validate_url accepts nats:// and tls:// and rejects bad URLs", () {
+    t.check(is_ok(validate_url("nats://127.0.0.1:4222")), "nats:// ok")
+    t.check(is_ok(validate_url("tls://user:pass@nats.example:4222")), "tls:// ok")
+    t.check(is_ok(validate_url("nats://[::1]:4222,tls://n2.example:4222")), "comma-separated cluster URLs ok")
+    bad = [
+      "",
+      "http://127.0.0.1:4222",
+      "nats://",
+      "tls://",
+      "nats://user:pass@",
+      "nats:///path",
+      "nats://:4222",
+      "nats://h1:4222,",
+      "nats://h1:4222,http://h2:80",
+      "nats://127.0.0.1:4222 ",
+      "nats://127.0.0.1:4222\n",
+      "nats://127.0.0.1:4222\u{7f}",
+      "nats://host\\evil",
+      "nats://host\"quote",
+      "nats://host'quote"
+    ]
+    all_bad = true
+    for u in bad {
+      if is_ok(validate_url(u)) {
+        all_bad = false
+      }
+    }
+    t.check(all_bad, "all bad nats urls rejected")
+    nil
+  })
+
+  t.test("sanitize_error strips credentials including @ in passwords and multiple URLs", () {
+    t.check(sanitize_error("timeout") == "timeout", "plain text")
+    t.check(sanitize_error("email a@b.com") == "email a@b.com", "no scheme")
+    t.check(sanitize_error("nats://u:p@ss@host:4222/x") == "nats://***@host:4222/x", "@ in password")
+    t.check(sanitize_error("a http://ok/1 b tls://u:pw@n:4222 contact x@y") == "a http://ok/1 b tls://***@n:4222 contact x@y", "second URL + trailing email")
+    t.check(sanitize_error("nats://host:4222/path@foo") == "nats://host:4222/path@foo", "@ after slash")
+    nil
+  })
+
+  t.test("validate_subject and validate_queue_group enforce NATS rules", () {
+    t.check(is_ok(validate_subject("orders.created", false)), "publish concrete subject")
+    t.check(is_ok(validate_subject("orders.*.created", true)), "subscribe * wildcard")
+    t.check(is_ok(validate_subject("orders.>", true)), "subscribe > wildcard")
+    t.check(is_ok(validate_subject(">", true)), "subscribe bare >")
+
+    bad_pub = ["", "orders.*", "orders.>", ".orders", "orders.", "orders..created", "orders created", "orders\tcreated", "orders.a*b"]
+    all_pub_bad = true
+    for s in bad_pub {
+      if is_ok(validate_subject(s, false)) {
+        all_pub_bad = false
+      }
+    }
+    t.check(all_pub_bad, "all bad publish subjects rejected")
+
+    bad_sub = ["", ".a", "a.", "a..b", "a.>.b", "a.foo*bar", "a.foo>bar", "a b"]
+    all_sub_bad = true
+    for s in bad_sub {
+      if is_ok(validate_subject(s, true)) {
+        all_sub_bad = false
+      }
+    }
+    t.check(all_sub_bad, "all bad subscribe subjects rejected")
+
+    t.check(is_ok(validate_queue_group("workers-1")), "valid queue group")
+    t.check(
+      !is_ok(validate_queue_group("")) && !is_ok(validate_queue_group("bad group")) && !is_ok(validate_queue_group("q*")) && !is_ok(validate_queue_group("q>")),
+      "invalid queue groups rejected"
+    )
+    nil
+  })
+
+  t.test("duration_to_timeout_ms, method_to_event, and format_event_payload", () {
+    if _ = duration_to_timeout_ms(time.Duration.millis(0)) {
+      t.check(false, "0 timeout must fail")
+    } else _ {
+      t.check(true, "0 timeout rejected")
+    }
+    t.check((duration_to_timeout_ms(time.Duration.nanos(1)) ?? 0) == 1, "sub-ms rounds up to 1")
+    t.check((duration_to_timeout_ms(time.Duration.seconds(5)) ?? 0) == 5000, "5s = 5000ms")
+    t.check((duration_to_timeout_ms(time.Duration.nanos(9223372036854775807)) ?? 0) == max_timeout_ms, "INT64_MAX clamps safely")
+
+    t.check((method_to_event(Method.create) ?? "") == "created", "create")
+    t.check((method_to_event(Method.update) ?? "") == "updated", "update")
+    t.check((method_to_event(Method.patch) ?? "") == "patched", "patch")
+    t.check((method_to_event(Method.remove) ?? "") == "removed", "remove")
+    find_nil = if _ = method_to_event(Method.find) { false } else { true }
+    t.check(find_nil, "find -> nil")
+
+    p_none = format_event_payload("removed", "/messages/1", Result.none) else _ { panic("none") }
+    t.check(p_none == "{\"event\":\"removed\",\"path\":\"/messages/1\",\"result\":null}", "Result.none payload")
+
+    rec: Record = ["id": "1"]
+    p_one = format_event_payload("created", "/messages", Result.one(rec)) else _ { panic("one") }
+    t.check(p_one == "{\"event\":\"created\",\"path\":\"/messages\",\"result\":{\"id\":\"1\"}}", "Result.one payload")
+
+    rec2: Record = ["id": "2"]
+    p_many = format_event_payload("updated", "/messages", Result.many([rec, rec2])) else _ { panic("many") }
+    t.check(p_many == "{\"event\":\"updated\",\"path\":\"/messages\",\"result\":[{\"id\":\"1\"},{\"id\":\"2\"}]}", "Result.many payload")
+    nil
+  })
+
+  t.finish()
+}

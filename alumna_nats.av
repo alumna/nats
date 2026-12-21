@@ -1,0 +1,22 @@
+// Single-import facade for Alumna NATS (pub/sub, queue groups, request/reply,
+// `publish_json`, and Alumna WebSocket fan-out).
+
+pub import alumna_nats.validate
+pub import alumna_nats.bus
+
+import alumna.error { StoreError }
+import std.time
+
+pub fn connect(
+  url: String = "nats://127.0.0.1:4222",
+  timeout: time.Duration = time.Duration.seconds(5)
+): NatsBus | StoreError {
+  NatsBus.connect(url, timeout: timeout)
+}
+
+pub fn from_env(
+  var_name: String = "NATS_URL",
+  timeout: time.Duration = time.Duration.seconds(5)
+): NatsBus | StoreError {
+  NatsBus.from_env(var_name: var_name, timeout: timeout)
+}

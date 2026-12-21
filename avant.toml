@@ -1,0 +1,14 @@
+[package]
+name = "alumna_nats"
+version = "0.1.0"
+
+[dependencies]
+alumna = { git = "https://github.com/avant-lang/backend.git", rev = "94d58fba84bee9a8099e90994f7faff649f2c7f9" }
+nats = { git = "https://github.com/avant-lang/nats.git", rev = "0019f8c895b414a6cb96b39f3055d0f3eddc2061" }
+
+[link]
+nats = "source"
+
+[coverage]
+include = ["."]
+exclude = ["tests", "bench", "deps"]
