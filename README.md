@@ -57,7 +57,7 @@ alumna_nats = { git = "https://github.com/alumna/nats.git", rev = "master" }
 nats = "source"
 ```
 
-Then run `avant fetch`. Requires Avant `>= v0.85.0`.
+Then run `avant fetch`. Requires Avant `>= v0.86.0`.
 
 ## Connection & Validation
 
