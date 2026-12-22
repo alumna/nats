@@ -2,31 +2,50 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master]
   pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       nats:
         image: nats:2-alpine
         ports:
           - 4222:4222
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Install libnats-dev
-        run: sudo apt-get update && sudo apt-get install -y libnats-dev pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnats-dev pkg-config
+
       - name: Install Avant
         run: |
-          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
           mkdir -p "$HOME/.avant"
-          tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
+          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.avant" --strip-components=1
           echo "$HOME/.avant" >> "$GITHUB_PATH"
+
       - name: Fetch dependencies
         run: avant fetch
+
+      - name: Format check
+        run: avant format --check alumna_nats.av alumna_nats/ tests/ bench/
+
       - name: Offline unit tests with coverage
         run: avant test --coverage tests/unit/
+
       - name: Live NATS 2 API tests
         env:
           NATS_URL: nats://127.0.0.1:4222
