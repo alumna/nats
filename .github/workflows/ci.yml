@@ -44,9 +44,35 @@ jobs:
         run: avant format --check alumna_nats.av alumna_nats/ tests/ bench/
 
       - name: Offline unit tests with coverage
-        run: avant test --coverage tests/unit/
+        run: |
+          avant test --coverage tests/unit/
+          cp coverage/lcov.info coverage/unit.lcov
 
-      - name: Live NATS 2 API tests
+      - name: Live NATS 2 API tests with coverage
         env:
           NATS_URL: nats://127.0.0.1:4222
-        run: avant test tests/api/test_live_nats_api.av
+        run: |
+          avant test --coverage tests/api/test_live_nats_api.av
+          cp coverage/lcov.info coverage/api.lcov
+
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/unit.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/unit.lcov
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload API coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/api.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/api.lcov
+          flags: api
+          fail_ci_if_error: false
+          disable_search: true
