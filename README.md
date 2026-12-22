@@ -4,7 +4,7 @@ NATS messaging and cross-process WebSocket fan-out for the [Alumna Backend](http
 
 `NatsBus` is a single process-wide `const class` providing:
 
-- Core NATS pub/sub (`publish`, `publish_json`, `subscribe`, `flush`, `drain`)
+- Core NATS pub/sub (`publish`, `publish_bytes`, `publish_json`, `subscribe`, `flush`, `drain`) and JetStream (`bus.jetstream()`)
 - Competing worker queue groups (`queue_subscribe`)
 - Synchronous request/reply (`request`)
 - Alumna `after_commit_hook` + `start_fanout` WebSocket fan-out bridge into `alumna.Connections`
@@ -74,10 +74,11 @@ bus = alumna_nats.from_env("NATS_URL")
 
 ## Pub/Sub, Queue Groups & Request/Reply
 
-- `bus.publish(subject, payload)` — zero-allocation subject validation + direct publish.
+- `bus.publish(subject, payload)` / `bus.publish_bytes(subject, payload: Bytes)` — zero-allocation subject validation + direct `String` or zero-copy `Bytes` publish.
 - `bus.publish_json(subject, data)` — encodes any Alumna `AnyData` / `Record` to JSON and publishes.
 - `bus.subscribe(subject)` / `bus.queue_subscribe(subject, queue)` — core fan-out or competing queue-group workers.
-- `bus.request(subject, payload, timeout:)` — synchronous request/reply with `time.Duration` timeout.
+- `bus.request(subject, payload, timeout:)` / `bus.request_bytes(subject, payload: Bytes, timeout:)` — synchronous request/reply with `time.Duration` timeout.
+- `bus.jetstream(timeout:)` — returns a thread-safe `const class nats.JetStream` handle for durable streams, push/pull consumers, `ack`/`nak`, and KV buckets.
 - `bus.flush(timeout:)` / `bus.drain(timeout:)` / `bus.close()` — graceful delivery and shutdown.
 
 ## Alumna WebSocket Fan-Out

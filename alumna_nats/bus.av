@@ -88,6 +88,23 @@ pub const class NatsBus {
     self.publish_raw(subject, payload)
   }
 
+  pub fn publish_bytes(subject: String, payload: Bytes): Void | StoreError {
+    validate_subject(subject, false)?
+    if c = self.client {
+      c.publish_bytes(subject, payload) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    if f = self.pub_fn {
+      (f)(subject, payload.to_s()) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    StoreError { msg: "nats client not connected" }
+  }
+
   pub fn publish_json(subject: String, data: AnyData): Void | StoreError {
     validate_subject(subject, false)?
     encoded = encode_any(data) else e {
@@ -108,6 +125,29 @@ pub const class NatsBus {
       return StoreError { msg: sanitize_error(e.message()) }
     }
     msg
+  }
+
+  pub fn request_bytes(
+    subject: String,
+    payload: Bytes,
+    timeout: time.Duration = time.Duration.seconds(5)
+  ): nats.Message | StoreError {
+    validate_subject(subject, false)?
+    t_ms = duration_to_timeout_ms(timeout)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    msg = c.request_bytes(subject, payload, timeout_ms: t_ms) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    msg
+  }
+
+  pub fn jetstream(timeout: time.Duration = time.Duration.seconds(5)): nats.JetStream | StoreError {
+    t_ms = duration_to_timeout_ms(timeout)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    js = c.jetstream(timeout_ms: t_ms) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    js
   }
 
   pub fn subscribe(subject: String): nats.Subscription | StoreError {

@@ -70,10 +70,12 @@ fn main {
     }
     t.check(bad_subj, "wildcard publish rejected")
 
-    // Runner without client returns StoreError on subscribe/queue_subscribe/request/start_fanout
+    // Runner without client returns StoreError on subscribe/queue_subscribe/request/start_fanout/jetstream
     if _ = bus.subscribe("a.b") { t.check(false, "sub needs client") } else _ { t.check(true, "sub without client errors") }
     if _ = bus.queue_subscribe("a.b", "q") { t.check(false, "qsub needs client") } else _ { t.check(true, "qsub without client errors") }
     if _ = bus.request("a.b", "x") { t.check(false, "req needs client") } else _ { t.check(true, "req without client errors") }
+    if _ = bus.request_bytes("a.b", "x".bytes) { t.check(false, "req_bytes needs client") } else _ { t.check(true, "request_bytes without client errors") }
+    if _ = bus.jetstream() { t.check(false, "js needs client") } else _ { t.check(true, "jetstream without client errors") }
     stop = sync.Mutex(StopFlag).new(StopFlag.new())
     if _ = bus.start_fanout("a.*", Connections.memory(), "/t", stop) { t.check(false, "fanout needs client") } else _ { t.check(true, "start_fanout without client errors") }
 

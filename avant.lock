@@ -3,10 +3,10 @@ version = 1
 
 [[package]]
 name = "alumna"
-source = "git+https://github.com/avant-lang/backend.git#94d58fba84bee9a8099e90994f7faff649f2c7f9"
-rev = "94d58fba84bee9a8099e90994f7faff649f2c7f9"
+source = "git+https://github.com/avant-lang/backend.git#35f64fc35427e658ce786732ade9782f0079c04f"
+rev = "35f64fc35427e658ce786732ade9782f0079c04f"
 
 [[package]]
 name = "nats"
-source = "git+https://github.com/avant-lang/nats.git#0019f8c895b414a6cb96b39f3055d0f3eddc2061"
-rev = "0019f8c895b414a6cb96b39f3055d0f3eddc2061"
+source = "git+https://github.com/avant-lang/nats.git#d296bbe7b7ceabc98fc5340b273f686f31d62e13"
+rev = "d296bbe7b7ceabc98fc5340b273f686f31d62e13"

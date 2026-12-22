@@ -3,8 +3,8 @@ name = "alumna_nats"
 version = "0.1.0"
 
 [dependencies]
-alumna = { git = "https://github.com/avant-lang/backend.git", rev = "94d58fba84bee9a8099e90994f7faff649f2c7f9" }
-nats = { git = "https://github.com/avant-lang/nats.git", rev = "0019f8c895b414a6cb96b39f3055d0f3eddc2061" }
+alumna = { git = "https://github.com/avant-lang/backend.git", rev = "35f64fc35427e658ce786732ade9782f0079c04f" }
+nats = { git = "https://github.com/avant-lang/nats.git", rev = "d296bbe7b7ceabc98fc5340b273f686f31d62e13" }
 
 [link]
 nats = "source"
