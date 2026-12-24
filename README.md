@@ -1,6 +1,6 @@
 # Alumna NATS
 
-NATS messaging and cross-process WebSocket fan-out for the [Alumna Backend](https://github.com/avant-lang/backend) framework in Avant, backed by the thread-safe `nats.Client` from [avant-lang/nats](https://github.com/avant-lang/nats).
+NATS messaging and cross-process WebSocket fan-out for the [Alumna Backend](https://github.com/alumna/backend) framework in Avant, backed by the thread-safe `nats.Client` from [avant-lang/nats](https://github.com/avant-lang/nats).
 
 `NatsBus` is a single process-wide `const class` providing:
 
@@ -50,7 +50,7 @@ Add `alumna_nats` to your `avant.toml` and opt into linking `nats`'s C shim (req
 
 ```toml
 [dependencies]
-alumna = { git = "https://github.com/avant-lang/backend.git", rev = "master" }
+alumna = { git = "https://github.com/alumna/backend.git", rev = "master" }
 alumna_nats = { git = "https://github.com/alumna/nats.git", rev = "master" }
 
 [link]
