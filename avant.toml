@@ -4,7 +4,7 @@ version = "0.3.0"
 
 [dependencies]
 alumna = { git = "https://github.com/alumna/backend.git", rev = "49833ed1801e69cb98bd9b991a0d628002758e1d" }
-nats = { git = "https://github.com/avant-lang/nats.git", rev = "f5921ea062fd0e4d7bd07296c1b442e42cb7ac25" }
+nats = { git = "https://github.com/avant-lang/nats.git", rev = "41b84e33f25cd5ddfd210d07c6b4eba46380597e" }
 
 [link]
 nats = "source"
