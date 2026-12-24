@@ -8,5 +8,5 @@ rev = "49833ed1801e69cb98bd9b991a0d628002758e1d"
 
 [[package]]
 name = "nats"
-source = "git+https://github.com/avant-lang/nats.git#41b84e33f25cd5ddfd210d07c6b4eba46380597e"
-rev = "41b84e33f25cd5ddfd210d07c6b4eba46380597e"
+source = "git+https://github.com/avant-lang/nats.git#07eceb805b7a34e567655051a491fa9639116c82"
+rev = "07eceb805b7a34e567655051a491fa9639116c82"
