@@ -1,8 +1,10 @@
 # alumna-nats Changelog
 
-## 0.3.0 - 2026-12-22
+## 0.3.0 - 2026-12-25
 
 ### Added
 
 * **Complete Avant rewrite (`alumna_nats.av`, `alumna_nats/`):** thread-safe `const class NatsBus` providing core pub/sub, competing worker queue groups, synchronous request/reply, zero-copy `publish_bytes` / `request_bytes`, JetStream (`bus.jetstream()`), and Alumna `after_commit_hook` + `start_fanout` WebSocket fan-out bridge into `alumna.Connections` (`>= v0.86.0`).
-* **Tests, benchmarks & CI:** 49 offline unit assertions, live NATS 2 API tests, `bench/bench_alumna_nats.av` (`1.93M msgs/s` single-thread publish, `964k msgs/s` `publish_json`, `856k msgs/s` 8-thread publish), and GitHub Actions CI.
+* **Optimizations (`alumna_nats/validate.av`, `alumna_nats/bus.av`):** single-pass `validate_subject` (+12.9% `publish`), zero-copy `Buf -> Bytes` in `publish_json` (+9.9%), and precomputed event subjects in `after_commit_hook`.
+* **Security hardening (`alumna_nats/validate.av`):** fixed `sanitize_error` to terminate authority scanning at `,` and quotes so credentials across comma-separated NATS cluster URLs are fully redacted.
+* **Tests, benchmarks & CI:** offline unit suite (**100% lines, 100% statements, 99% branches, 100% functions** with in-process mock NATS wire server), live NATS 2 API suite (13 assertions, 65% standalone line coverage), `--mutate-min 90` CI mutation gate (73/77 = 94% killed), upstream SHA-256 verified `nats.c v3.15.0` CI build, and `bench/bench_alumna_nats.av` (`2.34M msgs/s` `publish`, `2.56M msgs/s` `publish_bytes`, `1.33M msgs/s` `publish_json`, `859k msgs/s` 8-thread `publish`, `8.85 MiB` peak RSS).

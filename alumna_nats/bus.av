@@ -4,7 +4,7 @@
 import alumna.connections { Connections }
 import alumna.context { Context }
 import alumna.error { ServiceError, StoreError }
-import alumna.json_codec { encode_any }
+import alumna.json_codec { write_any }
 import alumna.types { AnyData }
 import alumna_nats.validate {
   duration_to_timeout_ms,
@@ -30,7 +30,7 @@ pub class StopFlag {
 
 pub const class NatsBus {
   client: nats.Client?
-  pub_fn: (fn(String, String): Void | nats.NatsError)?
+  pub_fn: fn(String, String): Void | nats.NatsError
   flush_fn: (fn(Int): Void | nats.NatsError)?
 
   fn initialize(self.client, self.pub_fn, self.flush_fn) {
@@ -45,7 +45,10 @@ pub const class NatsBus {
     c = nats.connect(url, timeout_ms: t_ms) else e {
       return StoreError { msg: sanitize_error(e.message()) }
     }
-    NatsBus.new(c, nil, nil)
+    pub_c = (subj: String, payload: String): Void | nats.NatsError {
+      c.publish(subj, payload)
+    }
+    NatsBus.new(c, pub_c, nil)
   }
 
   pub fn self.from_env(
@@ -68,19 +71,9 @@ pub const class NatsBus {
   }
 
   fn publish_raw(subject: String, payload: String): Void | StoreError {
-    if c = self.client {
-      c.publish(subject, payload) else e {
-        return StoreError { msg: sanitize_error(e.message()) }
-      }
-      return
+    (self.pub_fn)(subject, payload) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
     }
-    if f = self.pub_fn {
-      (f)(subject, payload) else e {
-        return StoreError { msg: sanitize_error(e.message()) }
-      }
-      return
-    }
-    StoreError { msg: "nats client not connected" }
   }
 
   pub fn publish(subject: String, payload: String): Void | StoreError {
@@ -88,29 +81,30 @@ pub const class NatsBus {
     self.publish_raw(subject, payload)
   }
 
-  pub fn publish_bytes(subject: String, payload: Bytes): Void | StoreError {
-    validate_subject(subject, false)?
+  fn publish_bytes_raw(subject: String, payload: Bytes): Void | StoreError {
     if c = self.client {
       c.publish_bytes(subject, payload) else e {
         return StoreError { msg: sanitize_error(e.message()) }
       }
       return
     }
-    if f = self.pub_fn {
-      (f)(subject, payload.to_s()) else e {
-        return StoreError { msg: sanitize_error(e.message()) }
-      }
-      return
+    (self.pub_fn)(subject, payload.to_s()) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
     }
-    StoreError { msg: "nats client not connected" }
+  }
+
+  pub fn publish_bytes(subject: String, payload: Bytes): Void | StoreError {
+    validate_subject(subject, false)?
+    self.publish_bytes_raw(subject, payload)
   }
 
   pub fn publish_json(subject: String, data: AnyData): Void | StoreError {
     validate_subject(subject, false)?
-    encoded = encode_any(data) else e {
+    buf = Buf.new(64)
+    write_any(buf, data) else e {
       return StoreError { msg: e.message() }
     }
-    self.publish_raw(subject, encoded)
+    self.publish_bytes_raw(subject, buf.to_bytes())
   }
 
   pub fn request(
@@ -211,11 +205,21 @@ pub const class NatsBus {
   // Set `flush: true` only when synchronous broker acknowledgement per write is required.
   pub fn after_commit_hook(subject_prefix: String, flush: Bool = false): (fn(Context): ServiceError?) | StoreError {
     validate_subject(subject_prefix, false)?
+    sub_created = "${subject_prefix}.created"
+    sub_updated = "${subject_prefix}.updated"
+    sub_patched = "${subject_prefix}.patched"
+    sub_removed = "${subject_prefix}.removed"
     bus = self
     (ctx: Context): ServiceError? {
       ev = method_to_event(ctx.method) ?? return nil
+      subj = switch ctx.method {
+        case create { sub_created }
+        case update { sub_updated }
+        case patch { sub_patched }
+        else { sub_removed }
+      }
       payload = format_event_payload(ev, ctx.path, ctx.result) else _ { return nil }
-      bus.publish("${subject_prefix}.${ev}", payload) else _ { return nil }
+      bus.publish_raw(subj, payload) else _ { return nil }
       if flush {
         _ = bus.flush(timeout: time.Duration.seconds(2))
       }

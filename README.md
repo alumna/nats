@@ -108,23 +108,26 @@ Each commit publishes `{"event":"created"|"updated"|"patched"|"removed","path":"
 
 - **Thread-safe `const class`:** Share one `NatsBus` across all Alumna HTTP/WebSocket worker threads and `spawn` tasks.
 - **GC safepoint safety:** All blocking NATS operations run under `fun blocking` in `avant-lang/nats`.
-- **Note on JetStream:** Durable JetStream workqueue support will be added once JetStream C bindings land in `avant-lang/nats`.
+- **Credential sanitization:** URLs in error messages (including comma-separated cluster server lists) have `user:pass@` stripped to `***@`.
+- **JetStream:** Durable JetStream contexts are available directly via `bus.jetstream(timeout:)` backed by `avant-lang/nats` `v0.3.0`.
 
 ## Benchmarks
 
-Measured against local Docker `nats:2-alpine` with Avant `--release --cpu=native`, median of 3 rounds (`bench/bench_alumna_nats.av`, 32-byte payload):
+Measured against local Docker `nats:2-alpine` with Avant `v0.86.0` (`--release --cpu=native`), median of 3 rounds (`bench/bench_alumna_nats.av`, 32-byte payload):
 
-| Workload | Throughput (msgs/s) |
-| --- | ---: |
-| Single-thread `publish` (with zero-alloc subject validation) | 1,931,620 *(peak 2,044,676)* |
-| Single-thread `publish_json` (Alumna `Record` → JSON → NATS) | 963,929 |
-| 8-thread concurrent `publish` | 856,318 *(peak 904,584)* |
+| Workload | Throughput (msgs/s) | Peak RSS (`VmHWM`) |
+| --- | ---: | ---: |
+| Single-thread `publish` (single-pass subject validation) | **2,335,930** *(peak 2,411,207)* | 8.85 MiB |
+| Single-thread `publish_bytes` (zero-copy `Bytes`) | **2,557,675** *(peak 2,665,032)* | 8.85 MiB |
+| Single-thread `publish_json` (Alumna `Record` → `Buf` → `Bytes`) | **1,326,471** *(peak 1,397,350)* | 8.85 MiB |
+| 8-thread concurrent `publish` | **859,012** *(peak 887,531)* | 8.85 MiB |
 
 ## Testing and CI
 
-- **Offline unit suite (no NATS server required):** `avant test --coverage tests/unit/` (`validate.av` **99% lines / 98% branches / 100% functions**).
-- **Live NATS 2 top-down API suite:** `NATS_URL=nats://127.0.0.1:4222 avant test tests/api/test_live_nats_api.av` (combined Unit ∪ API coverage: **94% lines / 90% branches / 100% functions**).
-- **Mutation testing:** `avant test --mutate --jobs 8 tests/unit/test_validate.av`.
+- **Offline unit suite (no NATS server required):** `avant test --coverage tests/unit/` (**100% lines, 100% statements, 99% branches, 100% functions** across every file via an in-process mock NATS wire server).
+- **Live NATS 2 top-down API suite:** `NATS_URL=nats://127.0.0.1:4222 avant test --coverage tests/api/test_live_nats_api.av` (13 assertions; **65% lines, 68% branches, 94% functions** standalone against live NATS 2).
+- **Mutation testing gate:** `avant test --mutate --jobs 4 --mutate-filter /alumna_nats --mutate-min 90 tests/unit/` (**73/77 = 94% killed**, 97% on `validate.av`).
+- **CI:** `.github/workflows/ci.yml` builds upstream SHA-256 verified `nats.c v3.15.0` (with TLS host verification and compiler hardening), runs `avant format --check`, offline unit coverage, the `--mutate-min 90` mutation gate, and live NATS 2 API tests.
 
 ## License
 

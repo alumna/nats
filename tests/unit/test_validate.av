@@ -31,11 +31,15 @@ fn main {
     t.check(is_ok(validate_url("nats://127.0.0.1:4222")), "nats:// ok")
     t.check(is_ok(validate_url("tls://user:pass@nats.example:4222")), "tls:// ok")
     t.check(is_ok(validate_url("nats://[::1]:4222,tls://n2.example:4222")), "comma-separated cluster URLs ok")
+    t.check(is_ok(validate_url("nats://@127.0.0.1:4222")), "empty userinfo before @ ok")
+    t.check(is_ok(validate_url("nats://127.0.0.1:4222?opt=1")), "query terminates authority")
+    t.check(is_ok(validate_url("nats://127.0.0.1:4222#frag")), "fragment terminates authority")
     bad = [
       "",
       "http://127.0.0.1:4222",
       "nats://",
       "tls://",
+      "nats://@",
       "nats://user:pass@",
       "nats:///path",
       "nats://:4222",
@@ -64,6 +68,14 @@ fn main {
     t.check(sanitize_error("nats://u:p@ss@host:4222/x") == "nats://***@host:4222/x", "@ in password")
     t.check(sanitize_error("a http://ok/1 b tls://u:pw@n:4222 contact x@y") == "a http://ok/1 b tls://***@n:4222 contact x@y", "second URL + trailing email")
     t.check(sanitize_error("nats://host:4222/path@foo") == "nats://host:4222/path@foo", "@ after slash")
+    t.check(sanitize_error("nats://@127.0.0.1:4222") == "nats://***@127.0.0.1:4222", "@ immediately after scheme")
+    t.check(sanitize_error("x://@") == "x://***@", "@ at end of string")
+    t.check(sanitize_error("x://a@b?c=1") == "x://***@b?c=1", "stops authority at ?")
+    t.check(sanitize_error("x://a@b#c") == "x://***@b#c", "stops authority at #")
+    t.check(sanitize_error("nats://u1:p1@h1:4222,tls://u2:p2@h2:4222") == "nats://***@h1:4222,tls://***@h2:4222", "redacts credentials across comma-separated cluster URLs")
+    t.check(sanitize_error("connect \"nats://u:pw@h:4222\" failed") == "connect \"nats://***@h:4222\" failed", "stops authority at quote")
+    t.check(sanitize_error("://u:p@host") == "://***@host", "redacts when :// is at index 0")
+    t.check(sanitize_error("a://u@h :/") == "a://***@h :/", "trailing :/ does not read out of bounds")
     nil
   })
 
@@ -73,7 +85,7 @@ fn main {
     t.check(is_ok(validate_subject("orders.>", true)), "subscribe > wildcard")
     t.check(is_ok(validate_subject(">", true)), "subscribe bare >")
 
-    bad_pub = ["", "orders.*", "orders.>", ".orders", "orders.", "orders..created", "orders created", "orders\tcreated", "orders.a*b"]
+    bad_pub = ["", "orders.*", "orders.>", ".orders", "orders.", "orders..created", "orders created", "orders\tcreated", "orders\u{7f}created", "orders.a*b", "orders.a>b"]
     all_pub_bad = true
     for s in bad_pub {
       if is_ok(validate_subject(s, false)) {

@@ -26,9 +26,6 @@ fn has_bad_chars(s: String, forbid_quotes_backslash: Bool): Bool {
 
 fn find_scheme_sep(s: String, from: Int): Int {
   bs = s.bytes
-  if bs.size < 3 {
-    return -1
-  }
   i = from
   limit = bs.size - 2
   while i < limit {
@@ -59,7 +56,7 @@ pub fn sanitize_error(msg: String): String {
     auth_end = after
     while auth_end < bs.size {
       b = bs[auth_end]
-      if b == 47 || b == 63 || b == 35 || b <= 32 {
+      if b == 47 || b == 63 || b == 35 || b == 44 || b == 34 || b == 39 || b <= 32 {
         break
       }
       auth_end += 1
@@ -132,44 +129,53 @@ pub fn validate_url(url: String): Void | StoreError {
   }
 }
 
+// Single-pass subject validation (control/whitespace, empty tokens, and wildcard placement).
 pub fn validate_subject(subject: String, allow_wildcards: Bool): Void | StoreError {
-  if subject.size == 0 {
+  bs = subject.bytes
+  n = bs.size
+  if n == 0 {
     return StoreError { msg: "nats subject cannot be empty" }
   }
-  if has_bad_chars(subject, false) {
-    return StoreError { msg: "nats subject contains invalid whitespace or control character" }
-  }
-  bs = subject.bytes
-  if bs[0] == 46 || bs[bs.size - 1] == 46 {
+  if bs[0] == 46 || bs[n - 1] == 46 {
     return StoreError { msg: "nats subject cannot start or end with '.'" }
   }
   tok_start = 0
+  tok_has_wc = false
   i = 0
-  while i <= bs.size {
-    if i == bs.size || bs[i] == 46 {
+  while i <= n {
+    if i == n || bs[i] == 46 {
       tok_len = i - tok_start
       if tok_len == 0 {
         return StoreError { msg: "nats subject cannot contain empty token '..'" }
       }
-      if tok_len == 1 && bs[tok_start] == 42 {
-        if !allow_wildcards {
-          return StoreError { msg: "nats publish subject cannot contain wildcard '*'" }
+      if tok_has_wc {
+        if tok_len != 1 {
+          return StoreError { msg: "nats wildcard must occupy an entire token" }
         }
-      } else if tok_len == 1 && bs[tok_start] == 62 {
-        if !allow_wildcards {
-          return StoreError { msg: "nats publish subject cannot contain wildcard '>'" }
-        }
-        if i != bs.size {
-          return StoreError { msg: "nats wildcard '>' must be the final token" }
-        }
-      } else {
-        for j in tok_start..i {
-          if bs[j] == 42 || bs[j] == 62 {
-            return StoreError { msg: "nats wildcard must occupy an entire token" }
+        wc = bs[tok_start]
+        if wc == 42 {
+          if !allow_wildcards {
+            return StoreError { msg: "nats publish subject cannot contain wildcard '*'" }
+          }
+        } else {
+          if !allow_wildcards {
+            return StoreError { msg: "nats publish subject cannot contain wildcard '>'" }
+          }
+          if i != n {
+            return StoreError { msg: "nats wildcard '>' must be the final token" }
           }
         }
+        tok_has_wc = false
       }
       tok_start = i + 1
+    } else {
+      b = bs[i]
+      if b <= 32 || b == 127 {
+        return StoreError { msg: "nats subject contains invalid whitespace or control character" }
+      }
+      if b == 42 || b == 62 {
+        tok_has_wc = true
+      }
     }
     i += 1
   }
