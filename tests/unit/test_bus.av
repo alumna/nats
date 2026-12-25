@@ -173,56 +173,60 @@ fn main {
     srv = spawn {
       if listener = net.TcpListener.listen("127.0.0.1", 0) {
         port_ch.send(listener.port())
-        if conn = listener.accept(5000) {
-          defer conn.close()
-          _ = conn.set_read_timeout(50)
-          _ = conn.write("INFO {\"server_id\":\"mock\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576}\r\n".bytes)
-          inbox_sid = ""
-          fanout_sid = ""
-          buf = ""
-          while stop_ch.try_recv().is_nil() {
-            if chunk = conn.read(4096) {
-              if chunk.size == 0 {
-                break
-              }
-              buf = buf + chunk.to_s()
-              while buf.contains("\r\n") {
-                idx = 0
-                bs = buf.bytes
-                while idx + 1 < bs.size {
-                  if bs[idx] == 13 && bs[idx + 1] == 10 {
-                    break
-                  }
-                  idx += 1
+        for _acc in 0..2 {
+          _ = _acc
+          if conn = listener.accept(5000) {
+            defer conn.close()
+            _ = conn.set_read_timeout(50)
+            _ = conn.write("INFO {\"server_id\":\"mock\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576}\r\n".bytes)
+            inbox_sid = ""
+            fanout_sid = ""
+            buf = ""
+            while stop_ch.try_recv().is_nil() {
+              if chunk = conn.read(4096) {
+                if chunk.size == 0 {
+                  break
                 }
-                line = buf[0..idx]
-                buf = buf[(idx + 2)..buf.size]
-                if line == "PING" {
-                  _ = conn.write("PONG\r\n".bytes)
-                } else if line.starts_with("SUB ") {
-                  parts = line.split(" ")
-                  if parts.size >= 3 {
-                    subj = parts[1]
-                    sid = parts[parts.size - 1]
-                    if subj.starts_with("_INBOX.") {
-                      inbox_sid = sid
-                    } else if subj == "fan.>" {
-                      fanout_sid = sid
-                      _ = conn.write("MSG fan.1 ${fanout_sid} 5\r\nhello\r\n".bytes)
+                buf = buf + chunk.to_s()
+                while buf.contains("\r\n") {
+                  idx = 0
+                  bs = buf.bytes
+                  while idx + 1 < bs.size {
+                    if bs[idx] == 13 && bs[idx + 1] == 10 {
+                      break
+                    }
+                    idx += 1
+                  }
+                  line = buf[0..idx]
+                  buf = buf[(idx + 2)..buf.size]
+                  if line == "PING" {
+                    _ = conn.write("PONG\r\n".bytes)
+                  } else if line.starts_with("SUB ") {
+                    parts = line.split(" ")
+                    if parts.size >= 3 {
+                      subj = parts[1]
+                      sid = parts[parts.size - 1]
+                      if subj.starts_with("_INBOX.") {
+                        inbox_sid = sid
+                      } else if subj == "fan.>" {
+                        fanout_sid = sid
+                        _ = conn.write("MSG fan.1 ${fanout_sid} 5\r\nhello\r\n".bytes)
+                      }
+                    }
+                  } else if line.starts_with("PUB ") {
+                    parts = line.split(" ")
+                    if parts.size == 4 && inbox_sid.size > 0 {
+                      reply_to = parts[2]
+                      _ = conn.write("MSG ${reply_to} ${inbox_sid} 2\r\nok\r\n".bytes)
                     }
                   }
-                } else if line.starts_with("PUB ") {
-                  parts = line.split(" ")
-                  if parts.size == 4 && inbox_sid.size > 0 {
-                    reply_to = parts[2]
-                    _ = conn.write("MSG ${reply_to} ${inbox_sid} 2\r\nok\r\n".bytes)
-                  }
                 }
+              } else _ {
               }
-            } else _ {
             }
+          } else _ {
+            break
           }
-        } else _ {
         }
         listener.close()
       } else _ {
@@ -276,15 +280,19 @@ fn main {
       sf_idle.with (f) { f.stopped = true }
       _ = fh_idle.join()
 
-      // start_fanout with poll_ms > max_timeout_ms exits cleanly when bus closes (non-timeout break)
       sf2 = sync.Mutex(StopFlag).new(StopFlag.new())
       fh2 = b.start_fanout("idle.>", conns, "t", sf2, poll_ms: max_timeout_ms + 10) else e { panic("fanout2: ${e.message()}") }
       time.sleep(time.Duration.millis(20))
 
-      b.drain() else _ { panic("drain") }
       b.close()
       _ = fh2.join()
       t.check(b.is_closed(), "closed client reports is_closed")
+
+      b_drain = alumna_nats.connect("nats://127.0.0.1:${port}", timeout: time.Duration.seconds(2)) else e {
+        panic("mock nats connect 2: ${e.message()}")
+      }
+      b_drain.drain() else _ { panic("drain") }
+      b_drain.close()
 
       // Closed-client error propagation paths
       t.check(switch b.publish("a.b", "x") { case StoreError { true } else { false } }, "closed publish errors")

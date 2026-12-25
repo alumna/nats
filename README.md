@@ -124,8 +124,8 @@ Measured against local Docker `nats:2-alpine` with Avant `v0.86.0` (`--release -
 
 ## Testing and CI
 
-- **Offline unit suite (no NATS server required):** `avant test --coverage tests/unit/` (**100% lines, 100% statements, 99% branches, 100% functions** across every file via an in-process mock NATS wire server).
-- **Live NATS 2 top-down API suite:** `NATS_URL=nats://127.0.0.1:4222 avant test --coverage tests/api/test_live_nats_api.av` (13 assertions; **65% lines, 68% branches, 94% functions** standalone against live NATS 2).
+- **Offline unit suite (no NATS server required):** `avant test --coverage tests/unit/` (**100% lines, 100% statements, 100% branches, 100% functions** across every file via an in-process mock NATS wire server).
+- **Live NATS 2 top-down API suite:** `NATS_URL=nats://127.0.0.1:4222 avant test --coverage tests/api/test_live_nats_api.av` (32 assertions; **75% lines, 81% branches, 94% functions** standalone against live NATS 2, with `alumna_nats.av` at **100%** and `bus.av` at **93%**).
 - **Mutation testing gate:** `avant test --mutate --jobs 4 --mutate-filter /alumna_nats --mutate-min 90 tests/unit/` (**73/77 = 94% killed**, 97% on `validate.av`).
 - **CI:** `.github/workflows/ci.yml` builds upstream SHA-256 verified `nats.c v3.15.0` (with TLS host verification and compiler hardening), runs `avant format --check`, offline unit coverage, the `--mutate-min 90` mutation gate, and live NATS 2 API tests.
 

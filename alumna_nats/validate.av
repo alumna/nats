@@ -223,14 +223,11 @@ pub fn method_to_event(m: Method): String? {
 pub fn format_event_payload(event: String, path: String, res: Result): String | StoreError {
   buf = Buf.new(128)
   buf.push_str("{\"event\":")
-  write_any(buf, event) else e { return StoreError { msg: e.message() } }
+  _ = write_any(buf, event)
   buf.push_str(",\"path\":")
-  write_any(buf, path) else e { return StoreError { msg: e.message() } }
+  _ = write_any(buf, path)
   buf.push_str(",\"result\":")
   switch res {
-    case none {
-      buf.push_str("null")
-    }
     case one (r) {
       write_any(buf, r) else e { return StoreError { msg: e.message() } }
     }
@@ -243,6 +240,9 @@ pub fn format_event_payload(event: String, path: String, res: Result): String | 
         write_any(buf, r) else e { return StoreError { msg: e.message() } }
       }
       buf.push_byte(93) // ']'
+    }
+    else {
+      buf.push_str("null")
     }
   }
   buf.push_byte(125) // '}'

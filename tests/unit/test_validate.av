@@ -138,6 +138,20 @@ fn main {
     rec2: Record = ["id": "2"]
     p_many = format_event_payload("updated", "/messages", Result.many([rec, rec2])) else _ { panic("many") }
     t.check(p_many == "{\"event\":\"updated\",\"path\":\"/messages\",\"result\":[{\"id\":\"1\"},{\"id\":\"2\"}]}", "Result.many payload")
+
+    p_empty = format_event_payload("updated", "/messages", Result.many([])) else _ { panic("empty many") }
+    t.check(p_empty == "{\"event\":\"updated\",\"path\":\"/messages\",\"result\":[]}", "Result.many empty payload")
+
+    if _ = format_event_payload("created", "/m", Result.one(["bad": 0.0 / 0.0])) {
+      t.check(false, "NaN in Result.one must fail")
+    } else _ {
+      t.check(true, "NaN in Result.one rejected")
+    }
+    if _ = format_event_payload("created", "/m", Result.many([["bad": 0.0 / 0.0]])) {
+      t.check(false, "NaN in Result.many must fail")
+    } else _ {
+      t.check(true, "NaN in Result.many rejected")
+    }
     nil
   })
 
