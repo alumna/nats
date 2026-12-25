@@ -1,0 +1,317 @@
+// Bottom-up offline unit tests for alumna_nats.bus and alumna_nats facade.
+
+import alumna.connections { Connections, PushSocket }
+import alumna.context { Context, Result }
+import alumna.error { StoreError }
+import alumna.schema { Method }
+import alumna.types { AnyData, Record }
+import alumna_nats
+import alumna_nats.bus { NatsBus, StopFlag }
+import alumna_nats.validate { max_timeout_ms }
+import nats
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+class FakeBusLog {
+  pub sent: Array(String) = []
+  pub flushed: Int = 0
+  pub fail_next: Bool = false
+  pub fail_flush: Bool = false
+
+  pub fn initialize {
+  }
+}
+
+fn main {
+  t = std.testing.Test.new()
+
+  t.test("NatsBus offline runner: publish, publish_json, flush, drain, close, after_commit_hook", () {
+    log_mu = sync.Mutex(FakeBusLog).new(FakeBusLog.new())
+    bus = NatsBus.from_runner(
+      (subj: String, payload: String): Void | nats.NatsError {
+        log_mu.with (st): Void | nats.NatsError {
+          if st.fail_next {
+            st.fail_next = false
+            return nats.NatsError { msg: "err nats://u:secret@127.0.0.1:4222" }
+          }
+          st.sent.push("${subj}=${payload}")
+        }
+      },
+      flush_fn: (ms: Int): Void | nats.NatsError {
+        _ = ms
+        log_mu.with (st): Void | nats.NatsError {
+          if st.fail_flush {
+            st.fail_flush = false
+            return nats.NatsError { msg: "flush err nats://u:pw@127.0.0.1:4222" }
+          }
+          st.flushed += 1
+        }
+      }
+    )
+
+    t.check(!bus.is_closed(), "runner bus not closed")
+    bus.publish("orders.created", "hi") else _ { panic("pub") }
+    bus.publish_bytes("orders.bin", "raw".bytes) else _ { panic("pub bytes") }
+    rec: Record = ["id": 7]
+    bus.publish_json("orders.json", rec) else _ { panic("pub json") }
+    bus.flush() else _ { panic("flush") }
+    bus.drain() else _ { panic("drain") }
+
+    n_sent = log_mu.with (st): Int { st.sent.size }
+    s0 = log_mu.with (st): String { st.sent[0] }
+    s1 = log_mu.with (st): String { st.sent[1] }
+    s2 = log_mu.with (st): String { st.sent[2] }
+    fl = log_mu.with (st): Int { st.flushed }
+    t.check(n_sent == 3 && s0 == "orders.created=hi" && s1 == "orders.bin=raw" && s2 == "orders.json={\"id\":7}" && fl == 1, "publish + publish_bytes + publish_json + flush recorded")
+
+    // Error propagation + credential sanitization
+    log_mu.with (st) { st.fail_next = true }
+    err_msg = switch bus.publish("orders.fail", "x") {
+      case e: StoreError { e.message() }
+      else { "" }
+    }
+    t.check(err_msg == "err nats://***@127.0.0.1:4222", "publish error sanitized")
+
+    log_mu.with (st) { st.fail_next = true }
+    berr_msg = switch bus.publish_bytes("orders.fail", "x".bytes) {
+      case e: StoreError { e.message() }
+      else { "" }
+    }
+    t.check(berr_msg == "err nats://***@127.0.0.1:4222", "publish_bytes error sanitized")
+
+    log_mu.with (st) { st.fail_flush = true }
+    ferr_msg = switch bus.flush() {
+      case e: StoreError { e.message() }
+      else { "" }
+    }
+    t.check(ferr_msg == "flush err nats://***@127.0.0.1:4222", "flush error sanitized")
+
+    // Invalid subject rejected
+    bad_subj = switch bus.publish("orders.*", "x") {
+      case StoreError { true }
+      else { false }
+    }
+    t.check(bad_subj, "wildcard publish rejected")
+
+    // Runner without client returns StoreError on subscribe/queue_subscribe/request/start_fanout/jetstream
+    if _ = bus.subscribe("a.b") { t.check(false, "sub needs client") } else _ { t.check(true, "sub without client errors") }
+    if _ = bus.queue_subscribe("a.b", "q") { t.check(false, "qsub needs client") } else _ { t.check(true, "qsub without client errors") }
+    if _ = bus.request("a.b", "x") { t.check(false, "req needs client") } else _ { t.check(true, "req without client errors") }
+    if _ = bus.request_bytes("a.b", "x".bytes) { t.check(false, "req_bytes needs client") } else _ { t.check(true, "request_bytes without client errors") }
+    if _ = bus.jetstream() { t.check(false, "js needs client") } else _ { t.check(true, "jetstream without client errors") }
+    stop = sync.Mutex(StopFlag).new(StopFlag.new())
+    if _ = bus.start_fanout("a.*", Connections.memory(), "/t", stop) { t.check(false, "fanout needs client") } else _ { t.check(true, "start_fanout without client errors") }
+
+    // after_commit_hook publishes CRUD events without blocking flush by default
+    hook = bus.after_commit_hook("messages") else _ { panic("hook") }
+    ctx_find = Context.new("/messages", Method.find)
+    _ = (hook)(ctx_find)
+    t.check(log_mu.with (st): Int { st.sent.size } == 3, "find does not publish")
+
+    ctx_create = Context.new("/messages", Method.create)
+    ctx_create.result = Result.one(["body": "hi"])
+    _ = (hook)(ctx_create)
+    t.check(log_mu.with (st): Int { st.sent.size } == 4, "create publishes event")
+    t.check(log_mu.with (st): Int { st.flushed } == 1, "default after_commit_hook does not force blocking flush")
+    t.check(log_mu.with (st): String { st.sent[3] } == "messages.created={\"event\":\"created\",\"path\":\"/messages\",\"result\":{\"body\":\"hi\"}}", "event payload exact")
+
+    // update, patch, remove subjects
+    _ = (hook)(Context.new("/messages/1", Method.update))
+    _ = (hook)(Context.new("/messages/1", Method.patch))
+    _ = (hook)(Context.new("/messages/1", Method.remove))
+    t.check(log_mu.with (st): String { st.sent[4] }.starts_with("messages.updated="), "update hook subject")
+    t.check(log_mu.with (st): String { st.sent[5] }.starts_with("messages.patched="), "patch hook subject")
+    t.check(log_mu.with (st): String { st.sent[6] }.starts_with("messages.removed="), "remove hook subject")
+
+    // Opt-in flush: true flushes only when publish succeeds
+    hook_flush = bus.after_commit_hook("messages", flush: true) else _ { panic("hook_flush") }
+    _ = (hook_flush)(ctx_create)
+    t.check(log_mu.with (st): Int { st.flushed } == 2, "flush: true flushes after successful publish")
+    log_mu.with (st) { st.fail_next = true }
+    _ = (hook_flush)(ctx_create)
+    t.check(log_mu.with (st): Int { st.flushed } == 2, "flush: true skips flush when publish fails")
+
+    if _ = bus.after_commit_hook("bad.*") {
+      t.check(false, "wildcard prefix must fail")
+    } else _ {
+      t.check(true, "wildcard prefix rejected")
+    }
+
+    bus.close()
+    nil
+  })
+
+  t.test("connect and from_env error paths", () {
+    if _ = alumna_nats.connect("http://bad") {
+      t.check(false, "bad scheme must fail")
+    } else _ {
+      t.check(true, "connect rejects bad scheme")
+    }
+    if _ = alumna_nats.from_env("ALUMNA_NATS_NONEXISTENT_ENV_XYZ") {
+      t.check(false, "missing env must fail")
+    } else e {
+      t.check(e.message().contains("missing environment variable"), "from_env rejects missing env")
+    }
+    if _ = alumna_nats.from_env("PATH") {
+      t.check(false, "invalid URL in PATH must fail")
+    } else e {
+      t.check(e.message().contains("must start with nats://"), "from_env passes non-empty env to connect")
+    }
+    if _ = alumna_nats.connect("nats://127.0.0.1:1", timeout: time.Duration.millis(100)) {
+      t.check(false, "unreachable must fail")
+    } else _ {
+      t.check(true, "unreachable port returns StoreError")
+    }
+    nil
+  })
+
+  t.test("NatsBus live client paths against in-process mock NATS server", () {
+    port_ch = sync.Channel(Int).new(1)
+    stop_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      if listener = net.TcpListener.listen("127.0.0.1", 0) {
+        port_ch.send(listener.port())
+        for _acc in 0..2 {
+          _ = _acc
+          if conn = listener.accept(5000) {
+            defer conn.close()
+            _ = conn.set_read_timeout(50)
+            _ = conn.write("INFO {\"server_id\":\"mock\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576}\r\n".bytes)
+            inbox_sid = ""
+            fanout_sid = ""
+            buf = ""
+            while stop_ch.try_recv().is_nil() {
+              if chunk = conn.read(4096) {
+                if chunk.size == 0 {
+                  break
+                }
+                buf = buf + chunk.to_s()
+                while buf.contains("\r\n") {
+                  idx = 0
+                  bs = buf.bytes
+                  while idx + 1 < bs.size {
+                    if bs[idx] == 13 && bs[idx + 1] == 10 {
+                      break
+                    }
+                    idx += 1
+                  }
+                  line = buf[0..idx]
+                  buf = buf[(idx + 2)..buf.size]
+                  if line == "PING" {
+                    _ = conn.write("PONG\r\n".bytes)
+                  } else if line.starts_with("SUB ") {
+                    parts = line.split(" ")
+                    if parts.size >= 3 {
+                      subj = parts[1]
+                      sid = parts[parts.size - 1]
+                      if subj.starts_with("_INBOX.") {
+                        inbox_sid = sid
+                      } else if subj == "fan.>" {
+                        fanout_sid = sid
+                        _ = conn.write("MSG fan.1 ${fanout_sid} 5\r\nhello\r\n".bytes)
+                      }
+                    }
+                  } else if line.starts_with("PUB ") {
+                    parts = line.split(" ")
+                    if parts.size == 4 && inbox_sid.size > 0 {
+                      reply_to = parts[2]
+                      _ = conn.write("MSG ${reply_to} ${inbox_sid} 2\r\nok\r\n".bytes)
+                    }
+                  }
+                }
+              } else _ {
+              }
+            }
+          } else _ {
+            break
+          }
+        }
+        listener.close()
+      } else _ {
+        port_ch.send(0)
+      }
+      true
+    }
+    port = port_ch.recv() ?? 0
+    if port > 0 {
+      b = alumna_nats.connect("nats://127.0.0.1:${port}", timeout: time.Duration.seconds(2)) else e {
+        panic("mock nats connect: ${e.message()}")
+      }
+      t.check(!b.is_closed(), "connected client is open")
+      b.publish("a.b", "hi") else _ { panic("pub") }
+      b.publish_bytes("a.b", "bin".bytes) else _ { panic("pub_bytes") }
+      b.publish_json("a.b", ["k": 1]) else _ { panic("pub_json") }
+      b.flush() else _ { panic("flush") }
+
+      rep = b.request("rpc.echo", "ping", timeout: time.Duration.seconds(2)) else e { panic("req: ${e.message()}") }
+      t.check(rep.data == "ok", "client request ok")
+      rep_b = b.request_bytes("rpc.echo", "ping".bytes, timeout: time.Duration.seconds(2)) else e { panic("req_b: ${e.message()}") }
+      t.check(rep_b.data == "ok", "client request_bytes ok")
+
+      sub = b.subscribe("sub.>") else e { panic("sub: ${e.message()}") }
+      sub.close()
+      qsub = b.queue_subscribe("q.>", "workers") else e { panic("qsub: ${e.message()}") }
+      qsub.close()
+
+      js = b.jetstream() else e { panic("js: ${e.message()}") }
+      js.close()
+
+      // start_fanout with poll_ms <= 0 clamping + deterministic message forwarding (forwarded == 1)
+      conns = Connections.memory()
+      got_ch = sync.Channel(String).new(1)
+      sock = PushSocket.new((p: String) { got_ch.send(p) }, (bs: Bytes) { _ = bs }, () { })
+      conns.register("w1", sock)
+      conns.watch("w1", "t")
+      sf = sync.Mutex(StopFlag).new(StopFlag.new())
+      fh = b.start_fanout("fan.>", conns, "t", sf, poll_ms: 0) else e { panic("fanout: ${e.message()}") }
+      got_payload = got_ch.recv() ?? ""
+      sf.with (f) { f.stopped = true }
+      fwd = fh.join() ?? -1
+      t.check(fwd == 1 && got_payload == "hello", "start_fanout forwards 1 message deterministically and clamps poll_ms <= 0")
+
+      // Non-finite float rejected by publish_json before hitting broker
+      t.check(switch b.publish_json("a.b", 0.0 / 0.0) { case StoreError { true } else { false } }, "publish_json rejects NaN")
+
+      // start_fanout with poll_ms == 0 on idle subject clamps to 50ms and exits cleanly
+      sf_idle = sync.Mutex(StopFlag).new(StopFlag.new())
+      fh_idle = b.start_fanout("idle0.>", conns, "t", sf_idle, poll_ms: 0) else e { panic("fanout_idle: ${e.message()}") }
+      sf_idle.with (f) { f.stopped = true }
+      _ = fh_idle.join()
+
+      sf2 = sync.Mutex(StopFlag).new(StopFlag.new())
+      fh2 = b.start_fanout("idle.>", conns, "t", sf2, poll_ms: max_timeout_ms + 10) else e { panic("fanout2: ${e.message()}") }
+      time.sleep(time.Duration.millis(20))
+
+      b.close()
+      _ = fh2.join()
+      t.check(b.is_closed(), "closed client reports is_closed")
+
+      b_drain = alumna_nats.connect("nats://127.0.0.1:${port}", timeout: time.Duration.seconds(2)) else e {
+        panic("mock nats connect 2: ${e.message()}")
+      }
+      b_drain.drain() else _ { panic("drain") }
+      b_drain.close()
+
+      // Closed-client error propagation paths
+      t.check(switch b.publish("a.b", "x") { case StoreError { true } else { false } }, "closed publish errors")
+      t.check(switch b.publish_bytes("a.b", "x".bytes) { case StoreError { true } else { false } }, "closed publish_bytes errors")
+      t.check(switch b.request("a.b", "x") { case StoreError { true } else { false } }, "closed request errors")
+      t.check(switch b.request_bytes("a.b", "x".bytes) { case StoreError { true } else { false } }, "closed request_bytes errors")
+      t.check(switch b.jetstream() { case StoreError { true } else { false } }, "closed jetstream errors")
+      t.check(switch b.subscribe("a.>") { case StoreError { true } else { false } }, "closed subscribe errors")
+      t.check(switch b.queue_subscribe("a.>", "w") { case StoreError { true } else { false } }, "closed queue_subscribe errors")
+      t.check(switch b.flush() { case StoreError { true } else { false } }, "closed flush errors")
+      t.check(switch b.drain() { case StoreError { true } else { false } }, "closed drain errors")
+      t.check(switch b.start_fanout("a.>", conns, "t", sf) { case StoreError { true } else { false } }, "closed start_fanout errors")
+    } else {
+      t.check(false, "mock NATS server failed to bind")
+    }
+    stop_ch.send(1)
+    _ = srv.join()
+    nil
+  })
+
+  t.finish()
+}

@@ -1,0 +1,279 @@
+// Thread-safe `NatsBus` (`const class`) wrapping `avant-lang/nats` for Alumna Backend:
+// pub/sub, queue groups, request/reply, `publish_json`, and Alumna WebSocket fan-out.
+
+import alumna.connections { Connections }
+import alumna.context { Context }
+import alumna.error { ServiceError, StoreError }
+import alumna.json_codec { write_any }
+import alumna.types { AnyData }
+import alumna_nats.validate {
+  duration_to_timeout_ms,
+  format_event_payload,
+  max_timeout_ms,
+  method_to_event,
+  sanitize_error,
+  validate_queue_group,
+  validate_subject,
+  validate_url
+}
+import nats
+import std.process
+import std.sync
+import std.time
+
+pub class StopFlag {
+  pub stopped: Bool = false
+
+  pub fn initialize {
+  }
+}
+
+pub const class NatsBus {
+  client: nats.Client?
+  pub_fn: fn(String, String): Void | nats.NatsError
+  flush_fn: (fn(Int): Void | nats.NatsError)?
+
+  fn initialize(self.client, self.pub_fn, self.flush_fn) {
+  }
+
+  pub fn self.connect(
+    url: String = "nats://127.0.0.1:4222",
+    timeout: time.Duration = time.Duration.seconds(5)
+  ): NatsBus | StoreError {
+    validate_url(url)?
+    t_ms = duration_to_timeout_ms(timeout)?
+    c = nats.connect(url, timeout_ms: t_ms) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    pub_c = (subj: String, payload: String): Void | nats.NatsError {
+      c.publish(subj, payload)
+    }
+    NatsBus.new(c, pub_c, nil)
+  }
+
+  pub fn self.from_env(
+    var_name: String = "NATS_URL",
+    timeout: time.Duration = time.Duration.seconds(5)
+  ): NatsBus | StoreError {
+    url = process.env(var_name) ?? ""
+    if url.size == 0 {
+      return StoreError { msg: "missing environment variable ${var_name}" }
+    }
+    NatsBus.connect(url, timeout: timeout)
+  }
+
+  // Dependency-injection constructor for offline unit tests.
+  pub fn self.from_runner(
+    pub_fn: fn(String, String): Void | nats.NatsError,
+    flush_fn: fn(Int): Void | nats.NatsError = (ms: Int): Void | nats.NatsError { _ = ms }
+  ): NatsBus {
+    NatsBus.new(nil, pub_fn, flush_fn)
+  }
+
+  fn publish_raw(subject: String, payload: String): Void | StoreError {
+    (self.pub_fn)(subject, payload) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+  }
+
+  pub fn publish(subject: String, payload: String): Void | StoreError {
+    validate_subject(subject, false)?
+    self.publish_raw(subject, payload)
+  }
+
+  fn publish_bytes_raw(subject: String, payload: Bytes): Void | StoreError {
+    if c = self.client {
+      c.publish_bytes(subject, payload) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    (self.pub_fn)(subject, payload.to_s()) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+  }
+
+  pub fn publish_bytes(subject: String, payload: Bytes): Void | StoreError {
+    validate_subject(subject, false)?
+    self.publish_bytes_raw(subject, payload)
+  }
+
+  pub fn publish_json(subject: String, data: AnyData): Void | StoreError {
+    validate_subject(subject, false)?
+    buf = Buf.new(64)
+    write_any(buf, data) else e {
+      return StoreError { msg: e.message() }
+    }
+    self.publish_bytes_raw(subject, buf.to_bytes())
+  }
+
+  pub fn request(
+    subject: String,
+    payload: String,
+    timeout: time.Duration = time.Duration.seconds(5)
+  ): nats.Message | StoreError {
+    validate_subject(subject, false)?
+    t_ms = duration_to_timeout_ms(timeout)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    msg = c.request(subject, payload, timeout_ms: t_ms) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    msg
+  }
+
+  pub fn request_bytes(
+    subject: String,
+    payload: Bytes,
+    timeout: time.Duration = time.Duration.seconds(5)
+  ): nats.Message | StoreError {
+    validate_subject(subject, false)?
+    t_ms = duration_to_timeout_ms(timeout)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    msg = c.request_bytes(subject, payload, timeout_ms: t_ms) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    msg
+  }
+
+  pub fn jetstream(timeout: time.Duration = time.Duration.seconds(5)): nats.JetStream | StoreError {
+    t_ms = duration_to_timeout_ms(timeout)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    js = c.jetstream(timeout_ms: t_ms) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    js
+  }
+
+  pub fn subscribe(subject: String): nats.Subscription | StoreError {
+    validate_subject(subject, true)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    sub = c.subscribe(subject) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    sub
+  }
+
+  pub fn queue_subscribe(subject: String, queue: String): nats.Subscription | StoreError {
+    validate_subject(subject, true)?
+    validate_queue_group(queue)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    sub = c.queue_subscribe(subject, queue) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    sub
+  }
+
+  pub fn flush(timeout: time.Duration = time.Duration.seconds(5)): Void | StoreError {
+    t_ms = duration_to_timeout_ms(timeout)?
+    if c = self.client {
+      c.flush(timeout_ms: t_ms) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    if f = self.flush_fn {
+      (f)(t_ms) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+    }
+  }
+
+  pub fn drain(timeout: time.Duration = time.Duration.seconds(5)): Void | StoreError {
+    t_ms = duration_to_timeout_ms(timeout)?
+    if c = self.client {
+      c.drain(timeout_ms: t_ms) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+    }
+  }
+
+  pub fn is_closed: Bool {
+    if c = self.client {
+      return c.is_closed()
+    }
+    false
+  }
+
+  pub fn close {
+    if c = self.client {
+      c.close()
+    }
+  }
+
+  // Returns an Alumna `after_commit` hook that publishes CRUD mutation events
+  // to `<subject_prefix>.<event>` (swallowing bus errors so client writes succeed).
+  // Set `flush: true` only when synchronous broker acknowledgement per write is required.
+  pub fn after_commit_hook(subject_prefix: String, flush: Bool = false): (fn(Context): ServiceError?) | StoreError {
+    validate_subject(subject_prefix, false)?
+    sub_created = "${subject_prefix}.created"
+    sub_updated = "${subject_prefix}.updated"
+    sub_patched = "${subject_prefix}.patched"
+    sub_removed = "${subject_prefix}.removed"
+    bus = self
+    (ctx: Context): ServiceError? {
+      ev = method_to_event(ctx.method) ?? return nil
+      subj = switch ctx.method {
+        case create { sub_created }
+        case update { sub_updated }
+        case patch { sub_patched }
+        else { sub_removed }
+      }
+      payload = format_event_payload(ev, ctx.path, ctx.result) else _ { return nil }
+      bus.publish_raw(subj, payload) else _ { return nil }
+      if flush {
+        _ = bus.flush(timeout: time.Duration.seconds(2))
+      }
+      nil
+    }
+  }
+
+  // Spawns a background fan-out task that subscribes to `subject` and forwards
+  // every received NATS payload to local Alumna WebSocket `connections` on `topic`.
+  // Waits until the subscription is registered (or returns `StoreError` if subscribing fails).
+  // Stops cleanly when `stop_flag` becomes true or the NATS client closes.
+  pub fn start_fanout(
+    subject: String,
+    connections: Connections,
+    topic: String,
+    stop_flag: sync.Mutex(StopFlag),
+    poll_ms: Int = 50
+  ): JoinHandle(Int) | StoreError {
+    validate_subject(subject, true)?
+    c = self.client ?? return StoreError { msg: "nats client not connected" }
+    eff_poll = if poll_ms <= 0 {
+      50
+    } else if poll_ms > max_timeout_ms {
+      max_timeout_ms
+    } else {
+      poll_ms
+    }
+    ready = sync.Channel(String).new(1)
+    handle = spawn {
+      forwarded = 0
+      if sub = c.subscribe(subject) {
+        defer sub.close()
+        _ = c.flush(timeout_ms: 2000)
+        ready.send("")
+        while !stop_flag.with((f): Bool { f.stopped }) && !c.is_closed() {
+          if msg = sub.next_msg(timeout_ms: eff_poll) {
+            _ = connections.send_topic(topic, msg.data)
+            forwarded += 1
+          } else e {
+            if !e.is_timeout() {
+              break
+            }
+          }
+        }
+      } else e {
+        ready.send(sanitize_error(e.message()))
+      }
+      forwarded
+    }
+    err_msg = ready.recv() ?? "nats fanout startup closed"
+    if err_msg.size > 0 {
+      _ = handle.join()
+      return StoreError { msg: err_msg }
+    }
+    handle
+  }
+}

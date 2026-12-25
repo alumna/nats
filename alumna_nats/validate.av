@@ -1,0 +1,250 @@
+// Pure URL, subject, queue-group, timeout validation, credential sanitization,
+// and single-buffer JSON event payload formatting for Alumna NATS.
+
+import alumna.context { Result }
+import alumna.error { StoreError }
+import alumna.json_codec { write_any }
+import alumna.schema { Method }
+import alumna.types { AnyData }
+import std.time
+
+pub const max_timeout_ms = 2147483647
+
+fn has_bad_chars(s: String, forbid_quotes_backslash: Bool): Bool {
+  bs = s.bytes
+  for i in 0..bs.size {
+    b = bs[i]
+    if b <= 32 || b == 127 {
+      return true
+    }
+    if forbid_quotes_backslash && (b == 34 || b == 39 || b == 92) {
+      return true
+    }
+  }
+  false
+}
+
+fn find_scheme_sep(s: String, from: Int): Int {
+  bs = s.bytes
+  i = from
+  limit = bs.size - 2
+  while i < limit {
+    if bs[i] == 58 && bs[i + 1] == 47 && bs[i + 2] == 47 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// Removes credentials (user:pass@) from every URL inside error text,
+// handling '@' inside passwords and stopping at authority boundaries.
+pub fn sanitize_error(msg: String): String {
+  if !msg.contains("@") || !msg.contains("://") {
+    return msg
+  }
+  bs = msg.bytes
+  buf = Buf.new(bs.size)
+  pos = 0
+  while pos < bs.size {
+    sep = find_scheme_sep(msg, pos)
+    if sep < 0 {
+      buf.push_str(msg[pos..bs.size])
+      break
+    }
+    after = sep + 3
+    auth_end = after
+    while auth_end < bs.size {
+      b = bs[auth_end]
+      if b == 47 || b == 63 || b == 35 || b == 44 || b == 34 || b == 39 || b <= 32 {
+        break
+      }
+      auth_end += 1
+    }
+    last_at = -1
+    k = auth_end - 1
+    while k >= after {
+      if bs[k] == 64 {
+        last_at = k
+        break
+      }
+      k -= 1
+    }
+    if last_at >= after {
+      buf.push_str(msg[pos..after])
+      buf.push_str("***@")
+      buf.push_str(msg[(last_at + 1)..auth_end])
+    } else {
+      buf.push_str(msg[pos..auth_end])
+    }
+    pos = auth_end
+  }
+  buf.to_s()
+}
+
+fn validate_single_url(part: String): Void | StoreError {
+  if !part.starts_with("nats://") && !part.starts_with("tls://") {
+    return StoreError { msg: "nats url must start with nats:// or tls://" }
+  }
+  after = if part.starts_with("nats://") { 7 } else { 6 }
+  bs = part.bytes
+  auth_end = after
+  while auth_end < bs.size {
+    b = bs[auth_end]
+    if b == 47 || b == 63 || b == 35 {
+      break
+    }
+    auth_end += 1
+  }
+  host_start = after
+  k = auth_end - 1
+  while k >= after {
+    if bs[k] == 64 {
+      host_start = k + 1
+      break
+    }
+    k -= 1
+  }
+  if host_start >= auth_end {
+    return StoreError { msg: "nats url missing host" }
+  }
+  // Reject ":port" with empty host (while allowing bracketed IPv6 "[::1]:4222").
+  if bs[host_start] == 58 {
+    return StoreError { msg: "nats url missing host" }
+  }
+}
+
+pub fn validate_url(url: String): Void | StoreError {
+  if url.size == 0 {
+    return StoreError { msg: "nats url cannot be empty" }
+  }
+  if has_bad_chars(url, true) {
+    return StoreError { msg: "nats url contains invalid characters" }
+  }
+  for part in url.split(",") {
+    if part.size == 0 {
+      return StoreError { msg: "nats url contains empty server entry" }
+    }
+    validate_single_url(part)?
+  }
+}
+
+// Single-pass subject validation (control/whitespace, empty tokens, and wildcard placement).
+pub fn validate_subject(subject: String, allow_wildcards: Bool): Void | StoreError {
+  bs = subject.bytes
+  n = bs.size
+  if n == 0 {
+    return StoreError { msg: "nats subject cannot be empty" }
+  }
+  if bs[0] == 46 || bs[n - 1] == 46 {
+    return StoreError { msg: "nats subject cannot start or end with '.'" }
+  }
+  tok_start = 0
+  tok_has_wc = false
+  i = 0
+  while i <= n {
+    if i == n || bs[i] == 46 {
+      tok_len = i - tok_start
+      if tok_len == 0 {
+        return StoreError { msg: "nats subject cannot contain empty token '..'" }
+      }
+      if tok_has_wc {
+        if tok_len != 1 {
+          return StoreError { msg: "nats wildcard must occupy an entire token" }
+        }
+        wc = bs[tok_start]
+        if wc == 42 {
+          if !allow_wildcards {
+            return StoreError { msg: "nats publish subject cannot contain wildcard '*'" }
+          }
+        } else {
+          if !allow_wildcards {
+            return StoreError { msg: "nats publish subject cannot contain wildcard '>'" }
+          }
+          if i != n {
+            return StoreError { msg: "nats wildcard '>' must be the final token" }
+          }
+        }
+        tok_has_wc = false
+      }
+      tok_start = i + 1
+    } else {
+      b = bs[i]
+      if b <= 32 || b == 127 {
+        return StoreError { msg: "nats subject contains invalid whitespace or control character" }
+      }
+      if b == 42 || b == 62 {
+        tok_has_wc = true
+      }
+    }
+    i += 1
+  }
+}
+
+pub fn validate_queue_group(queue: String): Void | StoreError {
+  if queue.size == 0 {
+    return StoreError { msg: "nats queue group cannot be empty" }
+  }
+  if has_bad_chars(queue, false) {
+    return StoreError { msg: "nats queue group contains invalid whitespace or control character" }
+  }
+  bs = queue.bytes
+  for i in 0..bs.size {
+    if bs[i] == 42 || bs[i] == 62 {
+      return StoreError { msg: "nats queue group cannot contain wildcard '*' or '>'" }
+    }
+  }
+}
+
+// Converts a positive Duration to whole milliseconds (overflow-free, clamped to INT32_MAX).
+pub fn duration_to_timeout_ms(d: time.Duration): Int | StoreError {
+  ns = d.ns
+  if ns <= 0 {
+    return StoreError { msg: "timeout must be > 0" }
+  }
+  ms = (ns - 1) / 1000000 + 1
+  if ms > max_timeout_ms {
+    return max_timeout_ms
+  }
+  ms
+}
+
+pub fn method_to_event(m: Method): String? {
+  switch m {
+    case create { "created" }
+    case update { "updated" }
+    case patch { "patched" }
+    case remove { "removed" }
+    else { nil }
+  }
+}
+
+// Single-buffer JSON serialization for Alumna after_commit WebSocket fan-out events.
+pub fn format_event_payload(event: String, path: String, res: Result): String | StoreError {
+  buf = Buf.new(128)
+  buf.push_str("{\"event\":")
+  _ = write_any(buf, event)
+  buf.push_str(",\"path\":")
+  _ = write_any(buf, path)
+  buf.push_str(",\"result\":")
+  switch res {
+    case one (r) {
+      write_any(buf, r) else e { return StoreError { msg: e.message() } }
+    }
+    case many (rs) {
+      buf.push_byte(91) // '['
+      for idx, r in rs {
+        if idx > 0 {
+          buf.push_byte(44) // ','
+        }
+        write_any(buf, r) else e { return StoreError { msg: e.message() } }
+      }
+      buf.push_byte(93) // ']'
+    }
+    else {
+      buf.push_str("null")
+    }
+  }
+  buf.push_byte(125) // '}'
+  buf.to_s()
+}

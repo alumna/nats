@@ -1,170 +1,137 @@
-name: Crystal CI
+name: CI
 
 on:
-  pull_request:
-    branches:
-      - master
-
   push:
-    branches:
-      - master
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE'
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  NATS_URL: nats://127.0.0.1:4222
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Force apt update
-        run: sudo -n apt-get update
-
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-      - run: crystal tool format --check
-
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       nats:
-        image: nats:2.10-alpine
+        image: nats:2-alpine
         ports:
           - 4222:4222
-        command: nats-server -js -m 8222 -sd /tmp
-        options: >-
-          --health-cmd "wget -qO- http://127.0.0.1:8222/healthz || exit 1"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
     steps:
-      - name: Force apt update
-        run: sudo -n apt-get update
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-      - uses: actions/cache@v6
-        with:
-          path: |
-            lib
-            ~/.cache/shards
-            %USERPROFILE%\.cache\shards
-          key: ${{ runner.os }}-crystal-latest-shards-${{ hashFiles('shard.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-crystal-latest-shards-
-      - run: shards install
-      - name: Run specs (Single-Threaded)
-        run: crystal spec --error-trace --verbose
-      - name: Run specs (Multi-Threaded)
-        run: crystal spec -Dpreview_mt -Dexecution_context --error-trace --verbose
-
-  coverage:
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      pull-requests: write
-    services:
-      nats:
-        image: nats:2.10-alpine
-        ports:
-          - 4222:4222
-        command: nats-server -js -m 8222 -sd /tmp
-        options: >-
-          --health-cmd "wget -qO- http://127.0.0.1:8222/healthz || exit 1"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - name: Force apt update
-        run: sudo -n apt-get update
-
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-
-      - name: Install kcov
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y kcov
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev
 
-      - uses: actions/cache@v6
+      - name: Cache nats.c 3.15.0
+        id: cache-natsc
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            lib
-            ~/.cache/shards
-          key: ubuntu-22.04-crystal-latest-shards-${{ hashFiles('shard.yml') }}
+          path: /usr/local/nats-c
+          key: nats-c-3.15.0-${{ runner.os }}-${{ runner.arch }}
 
-      - run: shards install
-
-      - name: Build specs binary
-        run: |
-          echo 'require "./spec/**"' > all_specs.cr
-          mkdir -p bin coverage
-          crystal build all_specs.cr -o bin/all_specs --debug
-
-      - name: Run kcov (src coverage)
-        run: |
-          kcov --clean --include-path=$(pwd)/src ./coverage ./bin/all_specs
-
-      - name: Require 100 percent src line coverage
+      - name: Build nats.c 3.15.0 from upstream (if not cached)
+        if: steps.cache-natsc.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          xml=$(find coverage -name cobertura.xml | sort | tail -1)
-          grep 'line-rate="1.000"' "$xml" | head -1
+          curl -fsSL https://github.com/nats-io/nats.c/archive/refs/tags/v3.15.0.tar.gz -o /tmp/nats-c.tar.gz
+          echo "aed133ecf121b0ec454c9d28d34edab41898f56a67dacce09a1a645e84c0edfe  /tmp/nats-c.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nats-c.tar.gz -C /tmp
+          cmake -S /tmp/nats.c-3.15.0 -B /tmp/nats-c-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/nats-c \
+            -DNATS_BUILD_WITH_TLS=ON \
+            -DNATS_BUILD_TLS_FORCE_HOST_VERIFY=ON \
+            -DNATS_BUILD_EXAMPLES=OFF \
+            -DNATS_BUILD_STREAMING=OFF \
+            -DNATS_COMPILER_HARDENING=ON \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/nats-c-build -j"$(nproc)"
+          sudo cmake --install /tmp/nats-c-build
+          rm -rf /tmp/nats-c.tar.gz /tmp/nats.c-3.15.0 /tmp/nats-c-build
 
-      - name: Generate unreachable report
+      - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
         run: |
-          crystal tool unreachable --format=codecov --no-color --exclude spec all_specs.cr > ./coverage/unreachable.codecov.json
+          echo "PKG_CONFIG_PATH=/usr/local/nats-c/lib/pkgconfig:/usr/local/nats-c/lib/x86_64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/usr/local/nats-c/lib:/usr/local/nats-c/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Generate macro coverage
+      - name: Install Avant
         run: |
-          crystal tool macro_code_coverage --format=codecov --no-color all_specs.cr > ./coverage/macro_coverage.root.codecov.json
+          mkdir -p "$HOME/.avant"
+          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.avant" --strip-components=1
+          echo "$HOME/.avant" >> "$GITHUB_PATH"
 
-      - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@v7
+      - name: Fetch dependencies
+        run: avant fetch
+
+      - name: Format check
+        run: avant format --check alumna_nats.av alumna_nats/ tests/ bench/
+
+      - name: Offline unit tests with coverage
+        run: |
+          avant test --coverage --junit junit-unit.xml tests/unit/
+          cp coverage/lcov.info coverage/unit.lcov
+
+      - name: Mutation tests
+        run: avant test --mutate --jobs 4 --mutate-filter /alumna_nats --mutate-min 90 tests/unit/
+
+      - name: Live NATS 2 API tests with coverage
+        env:
+          NATS_URL: nats://127.0.0.1:4222
+        run: |
+          avant test --coverage --junit junit-api.xml tests/api/test_live_nats_api.av
+          cp coverage/lcov.info coverage/api.lcov
+
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/unit.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          slug: alumna/nats
-          files: ./coverage/**/cobertura.xml,./coverage/**/cov.xml,./coverage/unreachable.codecov.json,./coverage/macro_coverage.*.codecov.json
-          flags: unittests
-          fail_ci_if_error: true
-          verbose: true
-
-      - name: Run specs and generate JUnit XML for Test Analytics
-        run: |
-          mkdir -p junit
-          crystal spec --junit_output ./junit --error-trace
-
-      - name: Upload test results to Codecov (Test Analytics)
-        if: ${{ !cancelled() }}
-        uses: codecov/codecov-action@v7
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: alumna/nats
-          report_type: test_results
-          files: ./junit/output.xml
-          flags: unittests
+          files: coverage/unit.lcov
+          flags: unit
           fail_ci_if_error: false
-          verbose: true
+          disable_search: true
+
+      - name: Upload API coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/api.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/api.lcov
+          flags: api
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-unit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-unit.xml
+          flags: unit
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload API test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-api.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-api.xml
+          flags: api
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true

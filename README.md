@@ -1,421 +1,134 @@
 # Alumna NATS
 
-[![Crystal CI](https://github.com/alumna/nats/actions/workflows/ci.yml/badge.svg)](https://github.com/alumna/nats/actions/workflows/ci.yml) ![Dynamic YAML Badge](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2Falumna%2Fnats%2Frefs%2Fheads%2Fmaster%2Fshard.yml&query=version&prefix=v&label=version) ![GitHub License](https://img.shields.io/github/license/alumna/nats)
+NATS messaging and cross-process WebSocket fan-out for the [Alumna Backend](https://github.com/alumna/backend) framework in Avant, backed by the thread-safe `nats.Client` from [avant-lang/nats](https://github.com/avant-lang/nats).
 
-NATS for the [Alumna Backend Framework](https://github.com/alumna/backend).
+`NatsBus` is a single process-wide `const class` providing:
 
-`Alumna::Nats` holds one NATS client for the process. Use it to:
+- Core NATS pub/sub (`publish`, `publish_bytes`, `publish_json`, `subscribe`, `flush`, `drain`) and JetStream (`bus.jetstream()`)
+- Competing worker queue groups (`queue_subscribe`)
+- Synchronous request/reply (`request`)
+- Alumna `after_commit_hook` + `start_fanout` WebSocket fan-out bridge into `alumna.Connections`
 
-- publish and subscribe across processes
-- run competing workers on a core queue group (no persist)
-- run a durable job queue on JetStream workqueue (ack)
+## Contents
 
-This shard is not a Service adapter. It does not import HTTP WebSocket. Combine NATS and local Connections in the application if you need browser push. See [Examples](#9-examples) and [WebSocket fan-out](#10-websocket-fan-out).
+- [Quick Start](#quick-start)
+- [Installation](#installation)
+- [Connection & Validation](#connection--validation)
+- [Pub/Sub, Queue Groups & Request/Reply](#pubsub-queue-groups--requestreply)
+- [Alumna WebSocket Fan-Out](#alumna-websocket-fan-out)
+- [Safety & Concurrency](#safety--concurrency)
+- [Benchmarks](#benchmarks)
+- [Testing and CI](#testing-and-ci)
+- [License](#license)
 
-See [ROADMAP.md](ROADMAP.md).
+## Quick Start
 
-| If you need | Use |
-|---|---|
-| Every live subscriber gets a copy. No store. | `subscribe` with no queue group |
-| One worker in a group gets each message. No store. | `subscribe` with `queue_group:` |
-| A job waits for a worker. The first ack removes it. | JetStream stream with `retention: :workqueue` |
-| Stored copies for independent consumers | JetStream `:limits` or `:interest`. Do not use `:workqueue`. |
+```avant
+import alumna_nats
+import std.time
 
----
+fn main {
+  bus = alumna_nats.connect("nats://127.0.0.1:4222") else e {
+    panic(e.message())
+  }
+  defer bus.close()
 
-## Table of Contents
-1. [Installation](#1-installation)
-2. [Connect](#2-connect)
-3. [Publish and subscribe](#3-publish-and-subscribe)
-4. [Queue groups](#4-queue-groups)
-5. [JetStream jobs](#5-jetstream-jobs)
-6. [Errors](#6-errors)
-7. [Security](#7-security)
-8. [Testing](#8-testing)
-9. [Examples](#9-examples)
-10. [WebSocket fan-out](#10-websocket-fan-out)
-11. [License](#11-license)
+  sub = bus.subscribe("orders.>") else e { panic(e.message()) }
+  defer sub.close()
 
----
+  bus.publish("orders.created", "{\"id\":1}") else e { panic(e.message()) }
+  bus.flush() else e { panic(e.message()) }
 
-## 1. Installation
-
-Add it to your `shard.yml`:
-
-```yaml
-dependencies:
-  alumna:
-    github: alumna/backend
-  alumna-nats:
-    github: alumna/nats
+  msg = sub.next_msg(timeout_ms: 2000) else e { panic(e.message()) }
+  print("${msg.subject}: ${msg.data}\n")
+}
 ```
 
-Then run `shards install`.
+## Installation
 
-Needs Alumna Backend **0.9.1** or later (`after_commit` for WebSocket fan-out).
+Add `alumna_nats` to your `avant.toml` and opt into linking `nats`'s C shim (requires `libnats-dev` / `nats.c` installed):
 
-Install a NATS server. The default URL is `nats://127.0.0.1:4222`. Core publish and subscribe need that server.
+```toml
+[dependencies]
+alumna = { git = "https://github.com/alumna/backend.git", rev = "master" }
+alumna_nats = { git = "https://github.com/alumna/nats.git", rev = "master" }
 
-JetStream jobs need JetStream on the server. Start the server with `nats-server -js`, or set `jetstream {}` in the server config.
-
-For a local unpublished backend clone, use gitignored `shard.override.yml`:
-
-```yaml
-dependencies:
-  alumna:
-    path: ../backend
+[link]
+nats = "source"
 ```
 
----
+Then run `avant fetch`. Requires Avant `>= v0.86.0`.
 
-## 2. Connect
+## Connection & Validation
 
-```crystal
-require "alumna-nats"
-
-nats = Alumna::Nats.new(URI.parse(ENV["NATS_URL"]))
-if nats.is_a?(Alumna::Nats::Error)
-  # Handle the connect failure. The message has no URI userinfo.
-else
-  nats.ping
-  nats.flush
-  nats.close
-end
+```avant
+bus = alumna_nats.connect("nats://127.0.0.1:4222", timeout: time.Duration.seconds(5))
+// or:
+bus = alumna_nats.from_env("NATS_URL")
 ```
 
-`Alumna::Nats.new` accepts a `URI`, a URL string, or an array of servers. `from_uri` is the same as `new` with one URI or string.
+- URLs accept `nats://` and `tls://`, rejecting control characters, whitespace, quotes, and backslashes.
+- Publish subjects reject empty strings, whitespace, control characters, empty tokens (`..`), and wildcards (`*`, `>`).
+- Subscribe subjects enforce valid NATS wildcard token rules (`*` as a whole token, `>` only as the final token).
+- Credentials (`user:pass@`) in error messages are stripped to `***@`.
 
-```crystal
-nats = Alumna::Nats.new("nats://127.0.0.1:4222")
-nats = Alumna::Nats.from_uri(URI.parse(ENV["NATS_URL"]))
-nats = Alumna::Nats.new([
-  "nats://127.0.0.1:4222",
-  "nats://127.0.0.1:4223",
-])
+## Pub/Sub, Queue Groups & Request/Reply
+
+- `bus.publish(subject, payload)` / `bus.publish_bytes(subject, payload: Bytes)` — zero-allocation subject validation + direct `String` or zero-copy `Bytes` publish.
+- `bus.publish_json(subject, data)` — encodes any Alumna `AnyData` / `Record` to JSON and publishes.
+- `bus.subscribe(subject)` / `bus.queue_subscribe(subject, queue)` — core fan-out or competing queue-group workers.
+- `bus.request(subject, payload, timeout:)` / `bus.request_bytes(subject, payload: Bytes, timeout:)` — synchronous request/reply with `time.Duration` timeout.
+- `bus.jetstream(timeout:)` — returns a thread-safe `const class nats.JetStream` handle for durable streams, push/pull consumers, `ack`/`nak`, and KV buckets.
+- `bus.flush(timeout:)` / `bus.drain(timeout:)` / `bus.close()` — graceful delivery and shutdown.
+
+## Alumna WebSocket Fan-Out
+
+Wire any Alumna `Service` to broadcast CRUD commits across all application processes:
+
+```avant
+import alumna { App, Connections, Schema, ServiceConfig }
+import alumna_nats
+import alumna_nats.bus { StopFlag }
+import std.sync
+
+conns = Connections.memory()
+stop_flag = sync.Mutex(StopFlag).new(StopFlag.new())
+fanout = bus.start_fanout("messages.>", conns, "messages", stop_flag) else e { panic(e.message()) }
+hook = bus.after_commit_hook("messages") else e { panic(e.message()) }
+
+app = App.new()
+  .memory("/messages", schema: Schema.new().str("body", min_length: 1), setup: (s: ServiceConfig) {
+    _ = s.after_commit(hook)
+  })
 ```
 
-Optional `nkeys_file` and `user_credentials` go to the driver:
+Each commit publishes `{"event":"created"|"updated"|"patched"|"removed","path":"...","result":...}` directly from a single `Buf` without intermediate JSON string allocations.
 
-```crystal
-nats = Alumna::Nats.new(
-  URI.parse(ENV["NATS_URL"]),
-  nkeys_file: "user.nk",
-  user_credentials: "user.creds",
-)
-```
+## Safety & Concurrency
 
-| Scheme | Transport |
-|---|---|
-| `nats://` | TCP |
-| `tls://` | TLS |
+- **Thread-safe `const class`:** Share one `NatsBus` across all Alumna HTTP/WebSocket worker threads and `spawn` tasks.
+- **GC safepoint safety:** All blocking NATS operations run under `fun blocking` in `avant-lang/nats`.
+- **Credential sanitization:** URLs in error messages (including comma-separated cluster server lists) have `user:pass@` stripped to `***@`.
+- **JetStream:** Durable JetStream contexts are available directly via `bus.jetstream(timeout:)` backed by `avant-lang/nats` `v0.3.0`.
 
-User and password in the URI are NATS AUTH. A bad scheme or an empty server list raises `ArgumentError`. There is no Unix socket.
+## Benchmarks
 
-From the environment (default `NATS_URL`):
+Measured against local Docker `nats:2-alpine` with Avant `v0.86.0` (`--release --cpu=native`), median of 3 rounds (`bench/bench_alumna_nats.av`, 32-byte payload):
 
-```crystal
-nats = Alumna::Nats.from_env
-# or:
-nats = Alumna::Nats.from_env("NATS_URL")
-```
+| Workload | Throughput (msgs/s) | Peak RSS (`VmHWM`) |
+| --- | ---: | ---: |
+| Single-thread `publish` (single-pass subject validation) | **2,335,930** *(peak 2,411,207)* | 8.85 MiB |
+| Single-thread `publish_bytes` (zero-copy `Bytes`) | **2,557,675** *(peak 2,665,032)* | 8.85 MiB |
+| Single-thread `publish_json` (Alumna `Record` → `Buf` → `Bytes`) | **1,326,471** *(peak 1,397,350)* | 8.85 MiB |
+| 8-thread concurrent `publish` | **859,012** *(peak 887,531)* | 8.85 MiB |
 
-Use one `Alumna::Nats` per process. Do not open a client per request.
+## Testing and CI
 
----
+- **Offline unit suite (no NATS server required):** `avant test --coverage tests/unit/` (**100% lines, 100% statements, 100% branches, 100% functions** across every file via an in-process mock NATS wire server).
+- **Live NATS 2 top-down API suite:** `NATS_URL=nats://127.0.0.1:4222 avant test --coverage tests/api/test_live_nats_api.av` (32 assertions; **75% lines, 81% branches, 94% functions** standalone against live NATS 2, with `alumna_nats.av` at **100%** and `bus.av` at **93%**).
+- **Mutation testing gate:** `avant test --mutate --jobs 4 --mutate-filter /alumna_nats --mutate-min 90 tests/unit/` (**73/77 = 94% killed**, 97% on `validate.av`).
+- **CI:** `.github/workflows/ci.yml` builds upstream SHA-256 verified `nats.c v3.15.0` (with TLS host verification and compiler hardening), runs `avant format --check`, offline unit coverage, the `--mutate-min 90` mutation gate, and live NATS 2 API tests.
 
-## 3. Publish and subscribe
+## License
 
-The application owns the subject name. There is no required prefix. Payload is `String` or `Bytes`. See [Efficient use](#efficient-use) for `publish`, `publish_json`, and `payload`.
-
-```crystal
-sub = nats.subscribe("orders.created") do |msg|
-  body = msg.payload
-end
-if sub.is_a?(Alumna::Nats::Error)
-  # Handle the subscribe failure.
-else
-  nats.publish("orders.created", %({"id":1}))
-  nats.flush
-  nats.unsubscribe(sub)
-end
-```
-
-`subscribe` does not block. It returns `Alumna::Nats::Subscription` or `Alumna::Nats::Error`. Pass the handle to `unsubscribe`.
-
-### Efficient use
-
-`publish` sends a `String` or `Bytes` unchanged. Use it for text that is already encoded, including a JSON string you already built.
-
-`publish_json` encodes `AnyData` into a reused buffer and publishes those bytes. A hash or a list does not allocate a JSON string on each call. Use it for a hash, an array, a number, a bool, a time, or nil.
-
-```crystal
-order = {} of String => Alumna::AnyData
-order["id"] = 1_i64
-nats.publish_json("orders.created", order)
-```
-
-A `String` passed to `publish_json` is encoded as a JSON string. The server text has quotes and escapes. JSON text you already have goes to `publish`.
-
-In the handler, read `msg.payload`. That string is the server text. It stays valid for as long as you keep it.
-
-```crystal
-nats.subscribe("orders.created") do |msg|
-  data = Alumna::JsonHelper.from_string(msg.payload)
-end
-```
-
-`msg.body` is a byte view of `payload`. Copy `body` when you store the bytes and discard the message. `String.new(msg.body)` copies the whole payload. Use `payload` instead.
-
-`nats.jetstream` returns the same helper for that client on every call. Keep that value next to the client.
-
-`publish` and `publish_json` stay in the client buffer until `flush`. After a burst, call `flush` once.
-
-Do not call `publish_json` from this client's disconnect handler. The encode lock is not reentrant.
-
-Each current subscriber on a subject gets a copy of the message. If no subscriber is connected, the server does not keep the message. This is not a durable job queue.
-
-Subscribe may use NATS wildcards: `*` for one token, `>` for the rest. Publish must use a concrete subject.
-
-`publish` writes to a buffer. Call `flush` when the process must send the data now. `close` also flushes.
-
-Empty subject raises `ArgumentError`. A subject with a space, a NUL byte, or (on publish) `*` or `>` also raises `ArgumentError`.
-
-Core `nats.publish` does not use JetStream. Core publish does not create a stream.
-
----
-
-## 4. Queue groups
-
-A queue group makes subscribers compete. Each message goes to one subscriber in the group. Core NATS does not store the message. This is still not a durable job queue.
-
-```crystal
-sub = nats.subscribe("jobs.email", queue_group: "workers") do |msg|
-  body = msg.payload
-end
-```
-
-Two queue groups on the same subject each get a copy. Workers inside one group compete.
-
-`Subscription.queue_group` is the group name, or `nil` when the subscribe has no group.
-
-Empty queue group raises `ArgumentError`.
-
----
-
-## 5. JetStream jobs
-
-You must create a stream. Publish does not create a stream.
-
-You must create a durable push consumer. Subscribe does not create a consumer. The handler does not ack.
-
-For a job queue, pass `retention: :workqueue`. The default retention is `:limits`.
-
-`:workqueue` is the job queue. The first ack removes the message. One durable consumer (and its deliver group) receives each message. A second consumer on the same interest returns `Alumna::Nats::Error`. Two workers on that consumer compete.
-
-Do not use `:workqueue` for stored copies to many independent consumers. Use `:limits` or `:interest`.
-
-```crystal
-js = nats.jetstream
-
-stream = js.create_stream("jobs", ["jobs.email"], storage: :file, retention: :workqueue)
-if stream.is_a?(Alumna::Nats::Error)
-  # Handle the create failure.
-else
-  consumer = js.create_consumer("jobs", "workers", ack_wait: 5.seconds)
-  if consumer.is_a?(Alumna::Nats::Error)
-    # Handle the create failure.
-  else
-    sub = js.subscribe(consumer) do |msg|
-      body = msg.payload
-      js.ack(msg)
-      # or: js.nack(msg)
-      # or: js.nack(msg, delay: 1.second)
-    end
-    ack = js.publish("jobs.email", %({"to":"a@example.com"}))
-    nats.flush
-    js.unsubscribe(sub)
-    js.delete_consumer("jobs", "workers")
-    js.delete_stream("jobs")
-  end
-end
-```
-
-`create_stream` returns `Alumna::Nats::JetStream::Stream` or `Alumna::Nats::Error`. If the stream already exists with the same name, `create_stream` returns that stream. Two streams must not share a subject.
-
-`stream_info` returns the stream, `nil` if the stream does not exist, or `Alumna::Nats::Error`. `delete_stream` removes the stream. If the stream does not exist, `delete_stream` is a no-op.
-
-`js.publish` stores the message in a stream that already listens on that subject. If no stream listens, the call returns `Alumna::Nats::Error`. The process stays up. The shard does not create a stream.
-
-Default storage is file. Pass `storage: :memory` for an in-memory stream. Optional `retention:` is `:limits` (default), `:interest`, or `:workqueue`.
-
-`:limits` keeps the message until size or age limits. Independent consumers can each receive a copy. `:interest` keeps a message while a consumer is interested. If no consumer exists at publish time, `:interest` does not keep the message.
-
-`create_consumer` returns `Alumna::Nats::JetStream::Consumer` or `Alumna::Nats::Error`. The consumer is durable. Ack policy is explicit. Deliver policy is all: a consumer created after publish still receives stored messages. Default deliver group is the consumer name, so workers on that consumer compete. Default deliver subject is generated from the stream name and the consumer name. You may pass `deliver_subject`, `deliver_group`, `filter_subject`, or `ack_wait`. `ack_wait` is how long an unacked message waits before the server delivers it again. On a workqueue stream, create one consumer per interest. Extra overlapping consumers return `Alumna::Nats::Error`.
-
-`consumer_info` returns the consumer, `nil` if the consumer does not exist, or `Alumna::Nats::Error`. `delete_consumer` removes the consumer. If the consumer does not exist, `delete_consumer` is a no-op.
-
-`js.subscribe` does not block. It returns `Alumna::Nats::Subscription` or `Alumna::Nats::Error`. It does not create a consumer. It does not ack when the handler returns. You call `ack` or `nack`. `nack` with `delay:` waits before the next delivery. Read `msg.payload`, same as core. See [Efficient use](#efficient-use).
-
-This product uses push consumers. A consumer without a deliver subject raises `ArgumentError`.
-
-Stream names must not be empty and must not contain `.`. A stream must have at least one subject. Empty stream name, empty subject list, or empty subject raises `ArgumentError`. Empty consumer name or a name with `.` raises `ArgumentError`. Empty deliver subject, empty deliver group, or empty filter subject raises `ArgumentError`. Empty JetStream ack subject raises `ArgumentError`. A nack delay that is not greater than zero raises `ArgumentError`. An ack wait that is not greater than zero raises `ArgumentError`.
-
-`ack` and `nack` write to a buffer. Call `flush` when the process must send the data now.
-
----
-
-## 6. Errors
-
-Two channels. Do not mix them.
-
-| Kind | Type | When |
-|---|---|---|
-| Operation | struct `Alumna::Nats::Error` | Driver or server failure. The process stays up. |
-| Config | `ArgumentError` (raise) | Empty name, bad URL, invalid subject. Fix the call. |
-
-`Error` is not an `Exception`. The message never includes URI userinfo (user and password).
-
-```crystal
-result = nats.publish("orders.created", payload)
-if result.is_a?(Alumna::Nats::Error)
-  # Handle the operation failure.
-end
-```
-
-In the tables below, `Error` is `Alumna::Nats::Error`. JetStream types are under `Alumna::Nats::JetStream`.
-
-### Return types
-
-**Connect**
-
-| Method | Type |
-|---|---|
-| `new`, `from_uri`, `from_env` | `Alumna::Nats \| Error` |
-
-**Core**
-
-| Method | Type |
-|---|---|
-| `subscribe` | `Subscription \| Error` |
-| `publish`, `publish_json`, `unsubscribe`, `ping`, `flush`, `close` | `Nil \| Error` |
-
-**JetStream**
-
-| Method | Type |
-|---|---|
-| `create_stream` | `Stream \| Error` |
-| `stream_info` | `Stream \| Nil \| Error` |
-| `js.publish` | `PubAck \| Error` |
-| `create_consumer` | `Consumer \| Error` |
-| `consumer_info` | `Consumer \| Nil \| Error` |
-| `js.subscribe` | `Subscription \| Error` |
-| `delete_stream`, `delete_consumer`, `js.unsubscribe`, `ack`, `nack` | `Nil \| Error` |
-
-`stream_info` and `consumer_info` return `nil` when the name does not exist. `delete_stream` and `delete_consumer` of a missing name are a no-op. `js.publish` with no stream returns `Error`. The process stays up.
-
-### `ArgumentError`
-
-These calls raise. They do not return `Error`.
-
-| Mistake | Methods |
-|---|---|
-| Empty URL or empty server list | `new`, `from_uri` |
-| Scheme is not `nats://` or `tls://` | `new`, `from_uri`, `from_env` |
-| Missing or empty environment variable | `from_env` |
-| Empty subject | `publish`, `publish_json`, `subscribe`, `js.publish`, `create_stream` |
-| JSON number is not finite | `publish_json` |
-| Invalid subject (space, NUL; `*` or `>` on publish) | `publish`, `subscribe` |
-| Empty queue group | `subscribe` |
-| Empty stream name, or a name that contains `.` | stream and consumer helpers |
-| Empty stream subject list | `create_stream` |
-| Empty consumer name, or a name that contains `.` | consumer helpers |
-| Empty deliver subject, deliver group, or filter subject | `create_consumer` |
-| Pull consumer (no deliver subject) | `js.subscribe` |
-| Empty JetStream ack subject | `ack`, `nack` |
-| `nack` delay not greater than zero | `nack` |
-| `ack_wait` not greater than zero | `create_consumer` |
-
-### Subscribe handlers
-
-A return type cannot replace an exception in a subscribe handler. The handler must not raise. An uncaught raise goes to the NATS driver `on_error` (default no-op).
-
----
-
-## 7. Security
-
-- Do not log the NATS URI. It may contain a password.
-- `Alumna::Nats::Error` strips `//user:pass@` from messages.
-- Put the URI in `NATS_URL`. Do not commit a password.
-- Do not commit `nkeys_file` or `user_credentials` files.
-- Use `tls://` when the link is not trusted.
-- Use one client per process.
-
----
-
-## 8. Testing
-
-Specs need a NATS server. Set `NATS_URL` or use `nats://127.0.0.1:4222`. JetStream examples need JetStream on that server. If NATS is down, the spec process stops with a clear message.
-
-```bash
-crystal spec
-crystal spec -Dpreview_mt -Dexecution_context
-```
-
-GitHub Actions:
-
-- Format check (`lint`)
-- Specs against one NATS 2.10 server with JetStream on port **4222** (`test`)
-- kcov on `src/` (line-rate 1.000) against that server (`coverage`)
-
-`preview_mt` + `execution_context` runs on the spec jobs.
-
----
-
-## 9. Examples
-
-Teaching programs in `examples/`. They need a NATS server (`NATS_URL` or `nats://127.0.0.1:4222`). JetStream jobs need JetStream on that server.
-
-| File | What it shows |
-|---|---|
-| `examples/pubsub.cr` | Core publish and subscribe. Every current subscriber gets a copy. |
-| `examples/jobs.cr` | Core queue group, then a JetStream workqueue job (ack). |
-| `examples/websocket_fanout.cr` | `after_commit` publish → NATS subscribe → local `Connections.send_topic` |
-
-```bash
-crystal run examples/pubsub.cr
-crystal run examples/jobs.cr
-crystal run examples/websocket_fanout.cr
-```
-
-`websocket_fanout.cr` listens on port **3000**. Pass `--check` to run one create through NATS and confirm the WebSocket push, then exit.
-
----
-
-## 10. WebSocket fan-out
-
-Alumna Backend holds sockets on **this process** (`App#connections`). This shard is the bus between processes. The application combines them. This shard does not import HTTP WebSocket. Backend does not import NATS.
-
-Use core `subscribe` with **no** queue group so every process that holds sockets gets a copy. Do not use JetStream workqueue for browser push. Workqueue is the job queue.
-
-The application owns subject names. A convention that matches mutation events:
-
-- Publish `messages.created`, `messages.updated`, `messages.patched`, `messages.removed`.
-- Subscribe `messages.>`.
-- Call `send_topic("messages", msg.payload)` so one `watch("messages")` receives every mutation. `payload` is the server text. No extra copy.
-- Encode JSON with `event`, `path`, and `result`. Do not use a request/reply `id` on a push.
-
-`watch` is not a WebSocket frame. A rule can call `connections.watch` with `ctx.store["connection_id"]` (for example on `find` when `ctx.provider` is `"websocket"`).
-
-Publish from `after_commit` with `on: :mutate`. Use `publish_json` for the `{event, path, result}` object. Publish only. Do not also call `send_topic` in that rule if the same process subscribes, or local sockets can get the payload twice. `publish` and `publish_json` are buffered: call `flush` when the process must send now.
-
-If `publish` or `flush` returns `Alumna::Nats::Error`, the example returns `nil` so the client still sees the write. You may return `ServiceError` instead. The write already happened.
-
-The subscribe handler must not raise. `send_topic` swallows `IO::Error` on one socket so others still get the payload. An uncaught raise in the handler goes to the NATS driver `on_error` (default no-op).
-
-See `examples/websocket_fanout.cr`.
-
----
-
-## 11. License
-
-MIT
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,187 @@
+// Top-down API / E2E tests for alumna_nats against live Docker NATS 2:
+// pub/sub, queue groups, request/reply, and Alumna App + Connections WebSocket fan-out.
+
+import alumna { App, AppClient, Connections, PushSocket, Schema, ServiceConfig, dig_str }
+import alumna.error { StoreError }
+import alumna_nats
+import alumna_nats.bus { StopFlag }
+import alumna_nats.validate { max_timeout_ms }
+import std.process
+import std.sync
+import std.testing
+import std.time
+
+fn main {
+  t = std.testing.Test.new()
+  url = process.env("NATS_URL") ?? "nats://127.0.0.1:4298"
+
+  t.test("live NATS pub/sub, queue groups, request/reply, and Alumna WebSocket fan-out", () {
+    bus = alumna_nats.from_env("NATS_URL") else e {
+      panic("from_env connect failed: ${e.message()}")
+    }
+    defer bus.close()
+    t.check(!bus.is_closed(), "live bus is open")
+
+    // 1. Core pub/sub + publish_bytes + publish_json
+    sub = bus.subscribe("alumna.test.>") else e { panic("sub: ${e.message()}") }
+    defer sub.close()
+    bus.publish("alumna.test.a", "hello") else e { panic("pub: ${e.message()}") }
+    bus.publish_bytes("alumna.test.b", "bin\u{0}data".bytes) else e { panic("pub_bytes: ${e.message()}") }
+    bus.publish_json("alumna.test.c", ["ok": true]) else e { panic("pub_json: ${e.message()}") }
+    bus.flush() else e { panic("flush: ${e.message()}") }
+    m1 = sub.next_msg(timeout_ms: 2000) else e { panic("next_msg: ${e.message()}") }
+    m2 = sub.next_msg(timeout_ms: 2000) else e { panic("next_msg 2: ${e.message()}") }
+    m3 = sub.next_msg(timeout_ms: 2000) else e { panic("next_msg 3: ${e.message()}") }
+    t.check(m1.subject == "alumna.test.a" && m1.data == "hello", "core pub/sub")
+    t.check(m2.subject == "alumna.test.b" && m2.data_bytes().size == 8, "publish_bytes preserves embedded NUL")
+    t.check(m3.subject == "alumna.test.c" && m3.data == "{\"ok\":true}", "publish_json round-trip")
+
+    // JetStream context creation
+    js = bus.jetstream() else e { panic("js: ${e.message()}") }
+    js.close()
+    t.check(true, "live jetstream context created")
+
+    // 2. Queue group competing delivery
+    q1 = bus.queue_subscribe("alumna.jobs", "workers") else e { panic("q1: ${e.message()}") }
+    q2 = bus.queue_subscribe("alumna.jobs", "workers") else e { panic("q2: ${e.message()}") }
+    defer q1.close()
+    defer q2.close()
+    bus.publish("alumna.jobs", "job-1") else _ { panic("pub job") }
+    bus.flush() else _ { panic("flush job") }
+    got_q = 0
+    if _ = q1.next_msg(timeout_ms: 200) { got_q += 1 } else _ { }
+    if _ = q2.next_msg(timeout_ms: 200) { got_q += 1 } else _ { }
+    t.check(got_q == 1, "queue group delivers to exactly one worker")
+
+    // 3. Request / Reply
+    ready = sync.Mutex(StopFlag).new(StopFlag.new())
+    replier = spawn {
+      if rep_sub = bus.subscribe("alumna.rpc") {
+        defer rep_sub.close()
+        _ = bus.flush()
+        ready.with (f) { f.stopped = true }
+        if req = rep_sub.next_msg(timeout_ms: 2000) {
+          if req.reply.size > 0 {
+            _ = bus.publish(req.reply, "pong:${req.data}")
+            _ = bus.flush()
+          }
+          true
+        } else _ {
+          false
+        }
+      } else _ {
+        false
+      }
+    }
+    for _w in 0..40 {
+      if ready.with((f): Bool { f.stopped }) {
+        break
+      }
+      time.sleep(time.Duration.millis(10))
+    }
+    reply = bus.request("alumna.rpc", "ping", timeout: time.Duration.seconds(2)) else e { panic("req: ${e.message()}") }
+    t.check(reply.data == "pong:ping", "request/reply round-trip")
+    t.check(replier.join() ?? false, "replier task finished")
+
+    // Also exercise direct connect(url) + request_bytes timeout error
+    bus2 = alumna_nats.connect(url) else e { panic("connect2: ${e.message()}") }
+    defer bus2.close()
+    t.check(switch bus2.request_bytes("alumna.no_replier", "hi".bytes, timeout: time.Duration.millis(50)) {
+      case StoreError { true }
+      else { false }
+    }, "request_bytes timeout returns StoreError")
+
+    // 4. Alumna App after_commit -> NATS -> Connections WebSocket fan-out
+    conns = Connections.memory()
+    received = sync.Mutex(Array(String)).new([])
+    sock = PushSocket.new(
+      (payload: String) { received.with (a) { a.push(payload) } },
+      (b: Bytes) { _ = b },
+      () { }
+    )
+    conns.register("ws-1", sock)
+    conns.watch("ws-1", "messages")
+
+    stop_flag = sync.Mutex(StopFlag).new(StopFlag.new())
+    fanout = bus.start_fanout("alumna.messages.>", conns, "messages", stop_flag, poll_ms: 20) else e {
+      panic("fanout: ${e.message()}")
+    }
+
+    hook = bus.after_commit_hook("alumna.messages", flush: true) else e { panic("hook: ${e.message()}") }
+    msg_schema = Schema.new().str("body", min_length: 1)
+    app = App.new()
+      .memory("/messages", schema: msg_schema, setup: (s: ServiceConfig) {
+        _ = s.after_commit(hook)
+      })
+    compiled = app.compile() else e { panic("compile: ${e.message()}") }
+    client = AppClient.new(compiled)
+
+    r = client.post("/messages", ["body": "hello-ws"])
+    t.check(r.status() == 201, "POST /messages 201")
+    rec = r.json_record() else _ { panic("json_record") }
+    id = dig_str(rec, "id") ?? ""
+
+    // Exercise find (no event), update, patch, and remove hooks
+    t.check(client.get("/messages").status() == 200, "GET /messages 200")
+    t.check(client.put("/messages/${id}", ["body": "updated-ws"]).status() == 200, "PUT /messages/:id 200")
+    t.check(client.patch("/messages/${id}", ["body": "patched-ws"]).status() == 200, "PATCH /messages/:id 200")
+    t.check(client.delete("/messages/${id}").status() == 204, "DELETE /messages/:id 204")
+
+    // Wait briefly for NATS fan-out to deliver all 4 CRUD events to local PushSocket
+    for _w in 0..40 {
+      if received.with((a): Int { a.size }) >= 4 {
+        break
+      }
+      time.sleep(time.Duration.millis(25))
+    }
+    stop_flag.with (f) { f.stopped = true }
+    _ = fanout.join()
+
+    got_n = received.with (a): Int { a.size }
+    t.check(got_n == 4, "WebSocket PushSocket received all 4 CRUD NATS fan-out events")
+    ws_msg = received.with (a): String { if a.size > 0 { a[0] } else { "" } }
+    t.check(ws_msg.contains("\"event\":\"created\"") && ws_msg.contains("hello-ws"), "fan-out event payload contains created + body")
+
+    // Exercise start_fanout poll_ms clamping + public validation & closed-bus error paths
+    sf_clamp = sync.Mutex(StopFlag).new(StopFlag.new())
+    f_clamp = bus.start_fanout("alumna.idle.>", conns, "messages", sf_clamp, poll_ms: 0) else e { panic("f_clamp: ${e.message()}") }
+    sf_clamp.with (f) { f.stopped = true }
+    _ = f_clamp.join()
+
+    sf_max = sync.Mutex(StopFlag).new(StopFlag.new())
+    f_max = bus.start_fanout("alumna.idle2.>", conns, "messages", sf_max, poll_ms: max_timeout_ms + 1) else e { panic("f_max: ${e.message()}") }
+    time.sleep(time.Duration.millis(20))
+
+    // Public validation errors
+    t.check(switch alumna_nats.connect("http://bad") { case StoreError { true } else { false } }, "live API bad url rejected")
+    t.check(switch alumna_nats.from_env("ALUMNA_NATS_MISSING_ENV_API") { case StoreError { true } else { false } }, "live API missing env rejected")
+    t.check(switch bus.publish("bad.*", "x") { case StoreError { true } else { false } }, "live API wildcard publish rejected")
+    t.check(switch bus.publish_json("alumna.nan", 0.0 / 0.0) { case StoreError { true } else { false } }, "live API publish_json NaN rejected")
+    t.check(switch bus.queue_subscribe("a.>", "bad group") { case StoreError { true } else { false } }, "live API invalid queue rejected")
+    t.check(switch bus.request("a.b", "x", timeout: time.Duration.millis(0)) { case StoreError { true } else { false } }, "live API 0 timeout rejected")
+
+    sub.close()
+    q1.close()
+    q2.close()
+    bus.close()
+    _ = f_max.join()
+    t.check(bus.is_closed(), "live bus reports closed")
+    t.check(switch bus.publish("alumna.x", "x") { case StoreError { true } else { false } }, "closed live publish errors")
+    t.check(switch bus.publish_bytes("alumna.x", "x".bytes) { case StoreError { true } else { false } }, "closed live publish_bytes errors")
+    t.check(switch bus.request("alumna.x", "x") { case StoreError { true } else { false } }, "closed live request errors")
+    t.check(switch bus.jetstream() { case StoreError { true } else { false } }, "closed live jetstream errors")
+    t.check(switch bus.subscribe("alumna.x") { case StoreError { true } else { false } }, "closed live subscribe errors")
+    t.check(switch bus.queue_subscribe("alumna.x", "q") { case StoreError { true } else { false } }, "closed live queue_subscribe errors")
+    t.check(switch bus.flush() { case StoreError { true } else { false } }, "closed live flush errors")
+    t.check(switch bus.drain() { case StoreError { true } else { false } }, "closed live drain errors")
+    if _ = bus.start_fanout("alumna.closed.>", conns, "messages", stop_flag) {
+      t.check(false, "start_fanout on closed bus must return StoreError")
+    } else _ {
+      t.check(true, "start_fanout on closed bus surfaces StoreError synchronously")
+    }
+    bus2.drain() else e { panic("drain2: ${e.message()}") }
+    nil
+  })
+
+  t.finish()
+}
