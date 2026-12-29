@@ -1,9 +1,9 @@
 [package]
 name = "alumna_nats"
-version = "0.3.0"
+version = "0.4.0"
 
 [dependencies]
-alumna = { git = "https://github.com/alumna/backend.git", rev = "49833ed1801e69cb98bd9b991a0d628002758e1d" }
+alumna = { git = "https://github.com/alumna/backend.git", rev = "9ac9656b8abd22da8f7579d049824512b01f9b47" }
 nats = { git = "https://github.com/avant-lang/nats.git", rev = "07eceb805b7a34e567655051a491fa9639116c82" }
 
 [link]

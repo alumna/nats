@@ -228,7 +228,11 @@ pub const class NatsBus {
   }
 
   // Spawns a background fan-out task that subscribes to `subject` and forwards
-  // every received NATS payload to local Alumna WebSocket `connections` on `topic`.
+  // every received NATS payload to local Alumna WebSocket `connections`.
+  // When `topic` is non-empty, all messages route to that static topic; when
+  // `topic` is `""`, each message routes dynamically to `msg.subject` (for
+  // wildcard subscriptions such as `"*"` or `"rides.>"`). Set `binary: true`
+  // to forward payloads via `connections.send_topic_bytes`.
   // Waits until the subscription is registered (or returns `StoreError` if subscribing fails).
   // Stops cleanly when `stop_flag` becomes true or the NATS client closes.
   pub fn start_fanout(
@@ -236,7 +240,8 @@ pub const class NatsBus {
     connections: Connections,
     topic: String,
     stop_flag: sync.Mutex(StopFlag),
-    poll_ms: Int = 50
+    poll_ms: Int = 50,
+    binary: Bool = false
   ): JoinHandle(Int) | StoreError {
     validate_subject(subject, true)?
     c = self.client ?? return StoreError { msg: "nats client not connected" }
@@ -256,7 +261,12 @@ pub const class NatsBus {
         ready.send("")
         while !stop_flag.with((f): Bool { f.stopped }) && !c.is_closed() {
           if msg = sub.next_msg(timeout_ms: eff_poll) {
-            _ = connections.send_topic(topic, msg.data)
+            target = if topic.size > 0 { topic } else { msg.subject }
+            if binary {
+              _ = connections.send_topic_bytes(target, msg.data.bytes)
+            } else {
+              _ = connections.send_topic(target, msg.data)
+            }
             forwarded += 1
           } else e {
             if !e.is_timeout() {

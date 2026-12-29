@@ -271,6 +271,18 @@ fn main {
       fwd = fh.join() ?? -1
       t.check(fwd == 1 && got_payload == "hello", "start_fanout forwards 1 message deterministically and clamps poll_ms <= 0")
 
+      // Dynamic subject routing (topic: "") + binary forwarding (binary: true)
+      got_bin_ch = sync.Channel(Bytes).new(1)
+      bin_sock = PushSocket.new((_p: String) { }, (bs: Bytes) { got_bin_ch.send(bs) }, () { })
+      conns.register("w_bin", bin_sock)
+      conns.watch("w_bin", "fan.1")
+      sf_bin = sync.Mutex(StopFlag).new(StopFlag.new())
+      fh_bin = b.start_fanout("fan.>", conns, "", sf_bin, poll_ms: 0, binary: true) else e { panic("fanout_bin: ${e.message()}") }
+      got_bin = got_bin_ch.recv() ?? "".bytes
+      sf_bin.with (f) { f.stopped = true }
+      fwd_bin = fh_bin.join() ?? -1
+      t.check(fwd_bin == 1 && got_bin == "hello".bytes, "start_fanout dynamic topic + binary forwards exact bytes to msg.subject")
+
       // Non-finite float rejected by publish_json before hitting broker
       t.check(switch b.publish_json("a.b", 0.0 / 0.0) { case StoreError { true } else { false } }, "publish_json rejects NaN")
 
