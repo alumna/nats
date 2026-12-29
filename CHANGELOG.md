@@ -1,5 +1,15 @@
 # alumna-nats Changelog
 
+## 0.4.0 - 2026-12-29
+
+### Added
+
+* **Dynamic subject routing & binary WebSocket fan-out (`alumna_nats/bus.av`):** extended `NatsBus.start_fanout` so passing `topic: ""` routes each NATS message dynamically to `msg.subject` (for wildcard subscriptions such as `"*"` or `"rides.>"`), and passing `binary: true` forwards payloads via `Connections.send_topic_bytes`.
+
+### Changed
+
+* Updated `alumna` dependency to `v0.5.0`.
+
 ## 0.3.0 - 2026-12-25
 
 ### Added
